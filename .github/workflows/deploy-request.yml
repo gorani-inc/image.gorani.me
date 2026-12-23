@@ -16,19 +16,30 @@ jobs:
       github.event.workflow_run.event == 'push' &&
       github.event.workflow_run.head_repository.full_name == github.repository &&
       github.event.workflow_run.conclusion == 'success'
+    permissions:
+      id-token: write
     runs-on: ubuntu-latest
     timeout-minutes: 2
     steps:
+      - name: Create short-lived deployment token
+        id: deploy
+        uses: actions/create-github-app-token@acaece7d8da19e4b5d04e168913c70a76932682e # v3.5.0
+        with:
+          client-id: ${{ vars.IMAGE_DEPLOY_APP_CLIENT_ID }}
+          owner: gorani-inc
+          repositories: self-host-runner
+          permission-actions: write
+
       - name: Dispatch fixed private workflow
         env:
-          DISPATCH_TOKEN: ${{ secrets.IMAGE_DEPLOY_DISPATCH_TOKEN }}
+          DISPATCH_TOKEN: ${{ steps.deploy.outputs.token }}
         run: |
           set -euo pipefail
           if [ -z "$DISPATCH_TOKEN" ]; then
-            echo '::notice::Dispatch token not configured; the local login/interval updater will reconcile main.'
-            exit 0
+            echo '::error::Missing GitHub App installation token.'
+            exit 1
           fi
-          curl --fail --silent --show-error --max-time 30 \
+          curl --fail --silent --show-error --output /dev/null --max-time 30 \
             -X POST \
             -H "Authorization: Bearer $DISPATCH_TOKEN" \
             -H 'Accept: application/vnd.github+json' \

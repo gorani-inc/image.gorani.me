@@ -66,7 +66,7 @@ checkout을 삭제하지 마세요. 기존 `.venv`도 건드리지 않습니다.
 | 비공개 runner 저장소 | Secret | `IMAGE_DEPLOY_USER_MAC` | LaunchAgent를 실행하는 macOS 사용자 |
 | 비공개 runner 저장소 | Variable | `IMAGE_DEPLOY_SSH_PORT` | 생략 시 22 |
 | 비공개 runner 저장소 | Variable | `IMAGE_DEPLOY_ENABLED` | 준비 완료 후 `true` |
-| 공개 이미지 저장소 | Secret | `IMAGE_DEPLOY_DISPATCH_TOKEN` | 아래 최소권한 토큰 |
+| 공개 이미지 저장소 | Variable | `IMAGE_DEPLOY_APP_CLIENT_ID` | 배포 전용 GitHub App의 Client ID |
 
 두 runner 각각의 `~/.ssh/ci_deploy` 공개키를 운영 사용자에게 등록하고, 신뢰할 수 있는 경로로
 확인한 운영 Mac SSH 호스트키를 각 runner의 `known_hosts`에 등록합니다. workflow는
@@ -74,10 +74,19 @@ checkout을 삭제하지 마세요. 기존 `.venv`도 건드리지 않습니다.
 기존 API 프로젝트와 같은 키를 재사용할 수 있지만 전용 키와 강제 명령/포워딩 금지를 권장합니다.
 SSH 접속은 사설망/VPN으로 한정하고 인터넷에 22/5432/445/8080 포트를 열지 않습니다.
 
-dispatch 토큰은 **비공개 runner 저장소 한 개의 Actions: write**만 허용하는 fine-grained PAT 또는
-GitHub App installation token이어야 합니다. 만료/갱신을 관리하세요. 일반 `GITHUB_TOKEN`은 다른
-저장소에 접근할 수 없습니다. 토큰 미등록 시 즉시 알림만 건너뛰고 로그인/5분 갱신은 계속됩니다.
-비공개 workflow는 활성화 후 수동 및 15분 간격 복구 실행도 지원합니다.
+즉시 배포 요청은 매 실행마다 [GitHub Actions OIDC](https://docs.github.com/en/apps/creating-github-apps/registering-a-github-app/creating-a-workload-federation-policy-for-a-github-app)로 설치 토큰을 발급합니다.
+개인 토큰이나 앱 개인 키를 저장하지 않습니다.
+
+1. 조직 소유의 비공개 GitHub App을 생성합니다. Webhook은 끄고 기본 Metadata 읽기 외에
+   Actions 읽기/쓰기만 허용합니다. 설치 대상은 비공개 runner 저장소 하나로 제한합니다.
+2. 앱의 Workload federation 정책에서 이 이미지 저장소와 `.github/workflows/deploy-request.yml`,
+   `main` 브랜치, `workflow_run` 이벤트만 허용합니다. PR 코드나 아티팩트를 이 작업에서 실행하지 않습니다.
+3. 전환 PR 병합 전에 공개 이미지 저장소에 위 Client ID 변수를 등록합니다.
+   병합 후 main CI 성공 → Request Private Deployment 성공 → 비공개 workflow 실행과 배포 SHA를 확인하고
+   기존 `IMAGE_DEPLOY_DISPATCH_TOKEN` Secret을 삭제합니다. 다른 사용처가 없는 기존 PAT도 폐기합니다.
+
+발급이나 요청 실패 시 즉시 알림 작업이 실패하며 이전 토큰으로 재시도하지 않습니다.
+로그인/5분 갱신과 비공개 workflow의 수동 및 15분 간격 복구 실행은 독립적으로 유지됩니다.
 
 Actions: write는 이 배포 workflow 하나로 한정된 권한이 아닙니다. 같은 저장소의 다른 수동 workflow
 실행과 Actions 관리에도 영향을 줄 수 있으므로 토큰 유출의 영향 범위를 저장소 전체로 평가하세요.
