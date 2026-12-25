@@ -121,6 +121,38 @@ print "$requests"
         )
         self.assertEqual(result.stdout.strip(), "2")
 
+    @unittest.skipUnless(sys.platform == "darwin", "LaunchAgent is macOS-only")
+    def test_installer_waits_for_the_old_service_to_stop(self) -> None:
+        installer = (PROJECT_ROOT / "scripts" / "install-launch-agent.sh").read_text(
+            encoding="utf-8"
+        )
+        start = installer.index('/bin/launchctl bootout "${domain}/${label}"')
+        end = installer.index('/bin/launchctl enable "${domain}/${label}"')
+        script = installer[start:end].replace("/bin/launchctl", "launchctl")
+        script = script.replace("/bin/sleep", "pause")
+        # launchd 대역: bootout은 바로 돌아오고, 서비스가 끝날 때까지 bootstrap을 거부한다.
+        doubles = """
+set -euo pipefail
+domain=gui/0 label=test plist_path=test.plist
+typeset -F now=0 stopped_at=0
+pause() { now=$((now + $1)); }
+launchctl() {
+  case "$1" in
+    bootout) stopped_at=$((now + stop_seconds)) ;;
+    print) ((now < stopped_at)) ;;
+    bootstrap) ((now >= stopped_at)) ;;
+  esac
+}
+"""
+        for stop_seconds, returncode in ((0, 0), (20, 0), (600, 1)):
+            with self.subTest(stop_seconds=stop_seconds):
+                result = subprocess.run(
+                    ["zsh", "-c", f"stop_seconds={stop_seconds}\n{doubles}{script}"],
+                    capture_output=True, text=True, timeout=5,
+                )
+                self.assertEqual(result.returncode, returncode, result.stderr)
+                self.assertEqual(result.stdout.count("기다립니다"), int(stop_seconds > 0))
+
     def test_app_declares_network_volume_usage(self) -> None:
         info_path = PROJECT_ROOT / "launchd" / "GoraniImageUpload-Info.plist"
         info = plistlib.loads(info_path.read_bytes())
