@@ -19,7 +19,8 @@ _PNG_KEEP = frozenset(
 )
 _WEBP_KEEP = frozenset({b"VP8 ", b"VP8L", b"VP8X", b"ALPH", b"ANIM", b"ANMF", b"ICCP"})
 _WEBP_EXIF_FLAG, _WEBP_XMP_FLAG = 0x08, 0x04
-_GIF_KEEP_APPLICATIONS = frozenset({b"NETSCAPE2.0", b"ANIMEXTS1.0", b"ICCRGBG1012"})
+_GIF_LOOP_APPLICATIONS = frozenset({b"NETSCAPE2.0", b"ANIMEXTS1.0"})
+_GIF_COLOUR_PROFILE = b"ICCRGBG1012"
 _TIFF_TYPE_SIZES = {1: 1, 2: 1, 3: 2, 4: 4, 5: 8, 6: 1, 7: 1, 8: 2, 9: 4, 10: 8, 11: 4, 12: 8, 13: 4}
 # 픽셀 해석에 필요한 태그. 설명·작성자·날짜·기기·XMP·IPTC·EXIF·GPS 와 모르는 태그는 버린다.
 _TIFF_KEEP = frozenset(
@@ -206,6 +207,24 @@ def _gif_subblocks_end(data: bytes, position: int) -> int:
     return position + 1
 
 
+def _gif_extension(block: bytes) -> bytes:
+    """장면 전환·반복 횟수·색 프로필만 다시 만든다. 그 밖의 확장과 뒤에 붙은 하위 블록은 버린다."""
+    label, size, payload = block[1], block[2], block[3:]
+    if label == 0xF9 and size >= 4:
+        return b"\x21\xf9\x04" + payload[:4] + b"\x00"
+    if label != 0xFF or size != 11:
+        return b""
+    name, position = payload[:11], 11
+    if name == _GIF_COLOUR_PROFILE:
+        return block
+    if name in _GIF_LOOP_APPLICATIONS:
+        while payload[position]:
+            if payload[position] >= 3 and payload[position + 1] == 1:
+                return b"\x21\xff\x0b" + name + b"\x03" + payload[position + 1:position + 4] + b"\x00"
+            position += payload[position] + 1
+    return b""
+
+
 def _strip_gif(data: bytes, _orientation: int) -> bytes:
     if data[:6] not in {b"GIF87a", b"GIF89a"}:
         raise InvalidImageError("Invalid GIF header")
@@ -224,19 +243,15 @@ def _strip_gif(data: bytes, _orientation: int) -> bytes:
             flags = data[position + 9]
             position += 10 + (3 << ((flags & 7) + 1) if flags & 0x80 else 0)
             position = _gif_subblocks_end(data, position + 1)
-            keep = has_image = True
+            has_image = True
         elif kind == 0x21:
-            label = data[position + 1]
             position = _gif_subblocks_end(data, position + 2)
-            keep = label == 0xF9 or (
-                label == 0xFF and data[start + 3:start + 14] in _GIF_KEEP_APPLICATIONS
-            )
         else:
             raise InvalidImageError("Invalid GIF block")
         if position > len(data):
             raise InvalidImageError("Truncated GIF block")
-        if keep:
-            output.append(data[start:position])
+        block = data[start:position]
+        output.append(block if kind == 0x2C else _gif_extension(block))
 
 
 def _strip_tiff(data: bytes, _orientation: int) -> bytes:

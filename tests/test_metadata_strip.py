@@ -124,6 +124,38 @@ class MetadataStripTests(unittest.TestCase):
         with Image.open(io.BytesIO(after)) as image:
             self.assertEqual((image.info["loop"], image.info["duration"]), (0, 70))
 
+    def test_gif_drops_data_hidden_in_kept_extensions(self) -> None:
+        clean = encode(
+            picture().convert("P"), "GIF", save_all=True, loop=3, duration=70,
+            append_images=[picture().transpose(Image.Transpose.ROTATE_180).convert("P")],
+        )
+        hidden = bytes((len(SECRET),)) + SECRET
+        loop = b"\x21\xff\x0bNETSCAPE2.0\x03\x01\x03\x00"
+        control = clean.index(b"\x21\xf9\x04")
+        self.assertIn(loop + b"\x00", clean)
+        for name, before in {
+            "extra loop block": clean.replace(loop, loop + hidden),
+            "block before the loop count": clean.replace(loop, loop[:14] + hidden + loop[14:]),
+            "extra control block": clean[:control + 7] + hidden + clean[control + 7:],
+            "long control block": (
+                clean[:control + 2] + bytes((4 + len(SECRET),)) + clean[control + 3:control + 7] + SECRET
+                + clean[control + 7:]
+            ),
+            "long application name": clean.replace(
+                loop, b"\x21\xff" + bytes((11 + len(SECRET),)) + b"ICCRGBG1012" + SECRET + b"\x00" + loop
+            ),
+        }.items():
+            with self.subTest(name):
+                self.assertIn(SECRET, before)
+                self.assertEqual(strip_metadata(before, "image/gif"), strip_metadata(clean, "image/gif"))
+        self.assertEqual(frames(strip_metadata(clean, "image/gif")), frames(clean))
+
+    def test_gif_keeps_the_colour_profile(self) -> None:
+        plain = encode(picture().convert("P"), "GIF")
+        start = 13 + (3 << ((plain[10] & 7) + 1))
+        profile = b"\x21\xff\x0bICCRGBG1012\x04\x01\x02\x03\x04\x02\x05\x06\x00"
+        self.assertIn(profile, strip_metadata(plain[:start] + profile + plain[start:], "image/gif"))
+
     def test_tiff_blanks_private_tags_on_every_page(self) -> None:
         for compression in (None, "tiff_lzw"):
             with self.subTest(compression=compression):
