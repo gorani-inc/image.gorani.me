@@ -42,6 +42,8 @@ _TIFF_CHILD_DIRECTORIES = frozenset({330, 34665, 34853, 40965})
 _TIFF_MAX_CHILD_DIRECTORIES = 100
 # 화면에 보이는 그림과 그 구성·보조 그림(투명도·깊이·밝기). 나머지 항목은 비운다.
 _HEIC_KEEP_ITEMS = frozenset({b"hvc1", b"grid", b"iden", b"iovl", b"tmap"})
+# 다른 그림으로 만드는 항목이 다시 다른 항목을 재료로 쓰는 단계. 실제 사진은 두세 단계다.
+_HEIC_MAX_DERIVATION = 8
 _HEIC_KEEP_META = frozenset({b"hdlr", b"pitm", b"iinf", b"iloc", b"iref", b"iprp", b"idat", b"dinf", b"grpl"})
 _HEIC_KEEP_PROPERTIES = frozenset(
     {b"hvcC", b"ispe", b"colr", b"pixi", b"irot", b"imir", b"clap", b"pasp", b"auxC", b"rloc", b"lsel",
@@ -455,6 +457,7 @@ def _copy_heic_meta(
     body, end = boxes[b"iinf"]
     visible: set[int] = set()
     ready: set[int] = set()
+    coded: set[int] = set()
     for kind, _, entry, entry_end in _iso_boxes(data, body + (6 if data[body] == 0 else 8), end):
         if kind != b"infe" or data[entry] not in {2, 3}:
             raise InvalidImageError("Unsupported HEIC item entry")
@@ -463,7 +466,9 @@ def _copy_heic_meta(
         named = entry + (14 if wide else 12)
         if data[named - 4:named] in _HEIC_KEEP_ITEMS:
             visible.add(item_id)
-            if data[named - 4:named] == b"iden":
+            if data[named - 4:named] == b"hvc1":
+                coded.add(item_id)
+            elif data[named - 4:named] == b"iden":
                 # 다른 그림을 그대로 가리키는 항목은 데이터가 없다. 가리키는 그림은 아래에서 확인한다.
                 ready.add(item_id)
         # 항목 이름도 자유롭게 적는 글자다.
@@ -481,28 +486,36 @@ def _copy_heic_meta(
             output[first:last] = data[first:last]
             ready.add(item_id)
     body = boxes[b"pitm"][0]
-    needed = {struct.unpack_from(">H" if data[body] == 0 else ">I", data, body + 4)[0]}
-    if b"iref" in boxes:
-        needed |= _heic_source_items(data, *boxes[b"iref"], visible)
-    if not needed <= ready:
+    primary = struct.unpack_from(">H" if data[body] == 0 else ">I", data, body + 4)[0]
+    sources = _heic_source_items(data, *boxes[b"iref"], visible) if b"iref" in boxes else {}
+    # 실제 그림 데이터까지 이어지는 항목만 쓸 수 있다. 재료가 없거나 서로를 가리키면 보여 줄 그림이 없다.
+    usable = coded & ready
+    for _ in range(_HEIC_MAX_DERIVATION):
+        usable |= {item_id for item_id, items in sources.items() if item_id in ready and items and items <= usable}
+    if not {primary}.union(*sources.values()) <= usable:
         # 대표 그림이나 이어 붙일 조각을 모르는 종류라 비웠으면 보이지 않는 사진이 저장된다.
         raise InvalidImageError("Missing HEIC picture data")
     if _ranges_overlap(kept, private):
         raise InvalidImageError("HEIC picture overlaps private data")
 
 
-def _heic_source_items(data: bytes, body: int, limit: int, visible: set[int]) -> set[int]:
-    """남길 그림이 재료로 쓰는(dimg) 항목 번호."""
+def _heic_source_items(data: bytes, body: int, limit: int, visible: set[int]) -> dict[int, set[int]]:
+    """남길 그림마다 재료로 쓰는(dimg) 항목 번호."""
     number, size = (">H", 2) if data[body] == 0 else (">I", 4)
-    items: set[int] = set()
+    items: dict[int, set[int]] = {}
     for kind, _, start, end in _iso_boxes(data, body + 4, limit):
-        if kind != b"dimg" or struct.unpack_from(number, data, start)[0] not in visible:
+        if kind != b"dimg":
+            continue
+        item_id = struct.unpack_from(number, data, start)[0]
+        if item_id not in visible:
             continue
         first = start + size + 2
         last = first + struct.unpack_from(">H", data, start + size)[0] * size
         if last > end:
             raise InvalidImageError("Invalid HEIC item reference")
-        items.update(value for value, in struct.iter_unpack(number, data[first:last]))
+        items.setdefault(item_id, set()).update(
+            value for value, in struct.iter_unpack(number, data[first:last])
+        )
     return items
 
 

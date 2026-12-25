@@ -357,10 +357,11 @@ class MetadataStripTests(unittest.TestCase):
             return struct.pack(">I4s", len(body) + 8, kind) + body
 
         def heic(offset: int, extra: bytes = b"", picture_size: int = 7,
-                 primary: int = 1, sizes: bytes = b"\x44\x00", copies: int = 0) -> bytes:
+                 primary: int = 1, sizes: bytes = b"\x44\x00", copies: int = 0,
+                 derived: tuple[bytes, ...] = ()) -> bytes:
             entries = b"".join(
                 box(b"infe", struct.pack(">IHH4s", 0x02000000, number, 0, kind) + SECRET + b"\x00")
-                for number, kind in enumerate((b"hvc1", b"Exif", b"xprv"), 1)
+                for number, kind in enumerate((b"hvc1", b"Exif", b"xprv", *derived), 1)
             )
             locations = b"".join(
                 struct.pack(">HHHII", number, 0, 1, offset + start, size)
@@ -370,7 +371,7 @@ class MetadataStripTests(unittest.TestCase):
             meta = b"\x00" * 4 + b"".join((
                 box(b"pitm", b"\x00" * 4 + struct.pack(">H", primary)),
                 box(b"hdlr", b"\x00" * 8 + b"pict" + b"\x00" * 12 + SECRET),
-                box(b"iinf", b"\x00" * 4 + struct.pack(">H", 3) + entries),
+                box(b"iinf", b"\x00" * 4 + struct.pack(">H", 3 + len(derived)) + entries),
                 box(b"iloc", b"\x00" * 4 + sizes + struct.pack(">H", 4 if copies else 3) + locations),
                 box(b"iprp", box(b"ipco", box(b"irot", b"\x01") + box(b"udes", SECRET)) + box(b"ipma", b"\x00" * 8)),
                 box(b"uuid", SECRET),
@@ -397,6 +398,23 @@ class MetadataStripTests(unittest.TestCase):
             with self.subTest(source=source):
                 if accepted:
                     self.assertIn(tiles, strip_metadata(data, "image/heic"))
+                else:
+                    with self.assertRaisesRegex(InvalidImageError, "picture data"):
+                        strip_metadata(data, "image/heic")
+        # 데이터가 없는 iden 이 대표이면, 실제 그림까지 이어지는 참조가 있어야 한다.
+        for sources, accepted in (
+            ({}, False), ({4: ()}, False), ({4: (1,)}, True), ({4: (4,)}, False),
+            ({4: (5,), 5: (1,)}, True), ({4: (5,), 5: (4,)}, False), ({4: (5,)}, False),
+        ):
+            links = box(b"iref", b"\x00" * 4 + b"".join(
+                box(b"dimg", struct.pack(f">HH{len(items)}H", number, len(items), *items))
+                for number, items in sources.items()
+            )) if sources else b""
+            options = {"primary": 4, "derived": (b"iden", b"iden")}
+            data = heic(heic(0, links, **options).index(b"PICTURE"), links, **options)
+            with self.subTest(sources=sources):
+                if accepted:
+                    self.assertIn(b"PICTURE", strip_metadata(data, "image/heic"))
                 else:
                     with self.assertRaisesRegex(InvalidImageError, "picture data"):
                         strip_metadata(data, "image/heic")
