@@ -356,7 +356,8 @@ class MetadataStripTests(unittest.TestCase):
         def box(kind: bytes, body: bytes) -> bytes:
             return struct.pack(">I4s", len(body) + 8, kind) + body
 
-        def heic(offset: int, extra: bytes = b"", picture_size: int = 7) -> bytes:
+        def heic(offset: int, extra: bytes = b"", picture_size: int = 7,
+                 primary: int = 1, sizes: bytes = b"\x44\x00", copies: int = 0) -> bytes:
             entries = b"".join(
                 box(b"infe", struct.pack(">IHH4s", 0x02000000, number, 0, kind) + SECRET + b"\x00")
                 for number, kind in enumerate((b"hvc1", b"Exif", b"xprv"), 1)
@@ -365,10 +366,12 @@ class MetadataStripTests(unittest.TestCase):
                 struct.pack(">HHHII", number, 0, 1, offset + start, size)
                 for number, start, size in ((1, 0, picture_size), (2, 7, len(SECRET)), (3, 7 + len(SECRET), len(SECRET)))
             )
+            locations += struct.pack(">HHH", 4, 0, copies) + struct.pack(">II", offset, 1) * copies if copies else b""
             meta = b"\x00" * 4 + b"".join((
+                box(b"pitm", b"\x00" * 4 + struct.pack(">H", primary)),
                 box(b"hdlr", b"\x00" * 8 + b"pict" + b"\x00" * 12 + SECRET),
                 box(b"iinf", b"\x00" * 4 + struct.pack(">H", 3) + entries),
-                box(b"iloc", b"\x00" * 4 + b"\x44\x00" + struct.pack(">H", 3) + locations),
+                box(b"iloc", b"\x00" * 4 + sizes + struct.pack(">H", 4 if copies else 3) + locations),
                 box(b"iprp", box(b"ipco", box(b"irot", b"\x01") + box(b"udes", SECRET)) + box(b"ipma", b"\x00" * 8)),
                 box(b"uuid", SECRET),
                 extra,
@@ -383,6 +386,33 @@ class MetadataStripTests(unittest.TestCase):
         self.assertNotIn(SECRET, after)
         self.assertIn(b"PICTURE", after)
         self.assertIn(box(b"irot", b"\x01"), after)
+        # 대표 그림이 모르는 종류이거나 없으면 빈 사진이 되므로 거부한다.
+        for primary in (3, 9):
+            with self.subTest(primary=primary), self.assertRaisesRegex(InvalidImageError, "picture data"):
+                strip_metadata(heic(before.index(b"PICTURE"), primary=primary), "image/heic")
+        # 이어 붙일 조각이 모르는 종류여도 같다.
+        for source, accepted in ((1, True), (3, False)):
+            tiles = box(b"iref", b"\x00" * 4 + box(b"dimg", struct.pack(">HHH", 1, 1, source)))
+            data = heic(heic(0, tiles).index(b"PICTURE"), tiles)
+            with self.subTest(source=source):
+                if accepted:
+                    self.assertIn(tiles, strip_metadata(data, "image/heic"))
+                else:
+                    with self.assertRaisesRegex(InvalidImageError, "picture data"):
+                        strip_metadata(data, "image/heic")
+        with self.assertRaisesRegex(InvalidImageError, "location table"):
+            strip_metadata(heic(before.index(b"PICTURE"), sizes=b"\x11\x00"), "image/heic")
+        # 구간 수는 파일 전체로 제한한다.
+        with patch("upload_service.metadata_strip._MAX_PIECES", 50):
+            for copies, accepted in ((40, True), (60, False)):
+                data = heic(heic(0, copies=copies).index(b"PICTURE"), copies=copies)
+                data = data.replace(struct.pack(">II", data.index(b"PICTURE"), 1), struct.pack(">II", len(data) - 1, 1))
+                with self.subTest(copies=copies):
+                    if accepted:
+                        strip_metadata(data, "image/heic")
+                    else:
+                        with self.assertRaisesRegex(InvalidImageError, "Too many"):
+                            strip_metadata(data, "image/heic")
         # 그림 길이를 늘려 촬영 정보를 덮으면 그 내용이 그림으로 남으므로 거부한다.
         for size in (8, 7 + len(SECRET)):
             with self.subTest(size=size), self.assertRaises(InvalidImageError):

@@ -36,7 +36,7 @@ _TIFF_DATA_TAGS = ((273, 279), (324, 325))
 # 압축 방식과 그림 위치를 잘못 읽으면 검사를 지나치거나 그림이 빠진다.
 _TIFF_CHECKED_TAGS = frozenset({254, 255, 259, 273, 279, 324, 325})
 # 한 줄마다 나눠 저장한 큰 그림도 넘지 않는 조각 수. 태그 하나와 파일 전체에 모두 적용한다. 개수를 부풀린 파일이 메모리를 쓰지 못하게 한다.
-_TIFF_MAX_PIECES = 200_000
+_MAX_PIECES = 200_000
 # 버리는 하위 디렉터리: 축소본·EXIF·GPS·상호 운용 정보.
 _TIFF_CHILD_DIRECTORIES = frozenset({330, 34665, 34853, 40965})
 _TIFF_MAX_CHILD_DIRECTORIES = 100
@@ -277,7 +277,7 @@ def _tiff_private_ranges(data: bytes, order: str, offsets: list[int]) -> list[tu
             value = start + 8 if size <= 4 else struct.unpack_from(order + "I", data, start + 8)[0]
             if size > 4 and not (offset in pictures and tag in _TIFF_KEEP):
                 ranges.append((value, value + size))
-                if len(ranges) > _TIFF_MAX_PIECES:
+                if len(ranges) > _MAX_PIECES:
                     raise InvalidImageError("Too many TIFF tags")
             if tag in _TIFF_CHILD_DIRECTORIES and kind in {4, 13} and value + size <= len(data):
                 if amount > _TIFF_MAX_CHILD_DIRECTORIES:
@@ -321,7 +321,7 @@ def _strip_tiff(data: bytes, _orientation: int) -> bytes:
             raise InvalidImageError("Invalid TIFF data range")
         output[start:start + size] = data[start:start + size]
         kept.append((start, start + size))
-        if len(kept) > _TIFF_MAX_PIECES:
+        if len(kept) > _MAX_PIECES:
             raise InvalidImageError("Too many TIFF image pieces")
 
     seen: set[int] = set()
@@ -349,7 +349,7 @@ def _strip_tiff(data: bytes, _orientation: int) -> bytes:
                 value = struct.unpack_from(order + "I", data, start + 8)[0]
                 keep(value, size)
             if tag in _TIFF_CHECKED_TAGS:
-                if kind not in {3, 4} or tag in numbers or amount > _TIFF_MAX_PIECES:
+                if kind not in {3, 4} or tag in numbers or amount > _MAX_PIECES:
                     raise InvalidImageError("Invalid TIFF image tag")
                 numbers[tag] = struct.unpack_from(f"{order}{amount}{'H' if kind == 3 else 'I'}", data, value)
             entries.append(data[start:start + 12])
@@ -436,7 +436,7 @@ def _copy_heic_meta(
         # 아래에서 비우는 이름과 데이터는 종류마다 하나만 다룬다.
         raise InvalidImageError("Repeated HEIC metadata box")
     boxes = _copy_heic_boxes(data, output, start + 4, limit, _HEIC_KEEP_META)
-    if not {b"iinf", b"iloc", b"iprp"} <= boxes.keys():
+    if not {b"pitm", b"iinf", b"iloc", b"iprp"} <= boxes.keys():
         raise InvalidImageError("Missing HEIC item tables")
     if b"hdlr" in boxes:
         # 처리기 종류 뒤의 이름은 만든 프로그램이 자유롭게 적는 글자다.
@@ -454,6 +454,7 @@ def _copy_heic_meta(
 
     body, end = boxes[b"iinf"]
     visible: set[int] = set()
+    ready: set[int] = set()
     for kind, _, entry, entry_end in _iso_boxes(data, body + (6 if data[body] == 0 else 8), end):
         if kind != b"infe" or data[entry] not in {2, 3}:
             raise InvalidImageError("Unsupported HEIC item entry")
@@ -462,19 +463,47 @@ def _copy_heic_meta(
         named = entry + (14 if wide else 12)
         if data[named - 4:named] in _HEIC_KEEP_ITEMS:
             visible.add(item_id)
+            if data[named - 4:named] == b"iden":
+                # 다른 그림을 그대로 가리키는 항목은 데이터가 없다. 가리키는 그림은 아래에서 확인한다.
+                ready.add(item_id)
         # 항목 이름도 자유롭게 적는 글자다.
         output[named:entry_end] = bytes(max(entry_end - named, 0))
     kept: list[tuple[int, int]] = []
     private: list[tuple[int, int]] = []
     for item_id, first, last in _heic_extents(data, boxes):
         (kept if item_id in visible else private).append((first, last))
+        if len(kept) + len(private) > _MAX_PIECES:
+            raise InvalidImageError("Too many HEIC item ranges")
         if item_id in visible:
             # 비운 상자나 표 안을 가리키면 지운 내용이 다시 복사된다.
             if not any(area <= first and last <= area_end for area, area_end in pictures):
                 raise InvalidImageError("HEIC picture is outside the image data")
             output[first:last] = data[first:last]
+            ready.add(item_id)
+    body = boxes[b"pitm"][0]
+    needed = {struct.unpack_from(">H" if data[body] == 0 else ">I", data, body + 4)[0]}
+    if b"iref" in boxes:
+        needed |= _heic_source_items(data, *boxes[b"iref"], visible)
+    if not needed <= ready:
+        # 대표 그림이나 이어 붙일 조각을 모르는 종류라 비웠으면 보이지 않는 사진이 저장된다.
+        raise InvalidImageError("Missing HEIC picture data")
     if _ranges_overlap(kept, private):
         raise InvalidImageError("HEIC picture overlaps private data")
+
+
+def _heic_source_items(data: bytes, body: int, limit: int, visible: set[int]) -> set[int]:
+    """남길 그림이 재료로 쓰는(dimg) 항목 번호."""
+    number, size = (">H", 2) if data[body] == 0 else (">I", 4)
+    items: set[int] = set()
+    for kind, _, start, end in _iso_boxes(data, body + 4, limit):
+        if kind != b"dimg" or struct.unpack_from(number, data, start)[0] not in visible:
+            continue
+        first = start + size + 2
+        last = first + struct.unpack_from(">H", data, start + size)[0] * size
+        if last > end:
+            raise InvalidImageError("Invalid HEIC item reference")
+        items.update(value for value, in struct.iter_unpack(number, data[first:last]))
+    return items
 
 
 def _heic_extents(data: bytes, boxes: dict[bytes, tuple[int, int]]):
@@ -484,6 +513,8 @@ def _heic_extents(data: bytes, boxes: dict[bytes, tuple[int, int]]):
         raise InvalidImageError("Unsupported HEIC location table")
     offset_size, length_size = data[body + 4] >> 4, data[body + 4] & 15
     base_size, index_size = data[body + 5] >> 4, data[body + 5] & 15 if version else 0
+    if not {offset_size, length_size, base_size, index_size} <= {0, 4, 8}:
+        raise InvalidImageError("Invalid HEIC location table")
     position = body + 6
 
     def number(size: int) -> int:
