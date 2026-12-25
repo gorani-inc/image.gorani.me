@@ -460,12 +460,17 @@ def _copy_heic_meta(
             visible.add(item_id)
         # 항목 이름도 자유롭게 적는 글자다.
         output[named:entry_end] = bytes(max(entry_end - named, 0))
+    kept: list[tuple[int, int]] = []
+    private: list[tuple[int, int]] = []
     for item_id, first, last in _heic_extents(data, boxes):
+        (kept if item_id in visible else private).append((first, last))
         if item_id in visible:
             # 비운 상자나 표 안을 가리키면 지운 내용이 다시 복사된다.
             if not any(area <= first and last <= area_end for area, area_end in pictures):
                 raise InvalidImageError("HEIC picture is outside the image data")
             output[first:last] = data[first:last]
+    if _ranges_overlap(kept, private):
+        raise InvalidImageError("HEIC picture overlaps private data")
 
 
 def _heic_extents(data: bytes, boxes: dict[bytes, tuple[int, int]]):

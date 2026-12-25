@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 import mimetypes
+import struct
 import subprocess
 import sys
 import warnings
@@ -367,7 +368,10 @@ def _read_header_with_pillow(source: Path, max_pixels: int) -> tuple[int, int, i
                 return image.width, image.height, orientation
     except (Image.DecompressionBombError, Image.DecompressionBombWarning) as exc:
         raise InvalidImageError("Image exceeds safe decoder pixel limits") from exc
-    except (UnidentifiedImageError, OSError) as exc:
+    except InvalidImageError:
+        raise
+    except (UnidentifiedImageError, OSError, SyntaxError, ValueError, struct.error) as exc:
+        # 머리말이 깨진 EXIF 는 Pillow 가 SyntaxError 등으로 알린다.
         raise InvalidImageError("Unable to decode uploaded image") from exc
 
 

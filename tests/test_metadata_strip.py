@@ -332,14 +332,14 @@ class MetadataStripTests(unittest.TestCase):
         def box(kind: bytes, body: bytes) -> bytes:
             return struct.pack(">I4s", len(body) + 8, kind) + body
 
-        def heic(offset: int, extra: bytes = b"") -> bytes:
+        def heic(offset: int, extra: bytes = b"", picture_size: int = 7) -> bytes:
             entries = b"".join(
                 box(b"infe", struct.pack(">IHH4s", 0x02000000, number, 0, kind) + SECRET + b"\x00")
                 for number, kind in enumerate((b"hvc1", b"Exif", b"xprv"), 1)
             )
             locations = b"".join(
                 struct.pack(">HHHII", number, 0, 1, offset + start, size)
-                for number, start, size in ((1, 0, 7), (2, 7, len(SECRET)), (3, 7 + len(SECRET), len(SECRET)))
+                for number, start, size in ((1, 0, picture_size), (2, 7, len(SECRET)), (3, 7 + len(SECRET), len(SECRET)))
             )
             meta = b"\x00" * 4 + b"".join((
                 box(b"hdlr", b"\x00" * 8 + b"pict" + b"\x00" * 12 + SECRET),
@@ -359,6 +359,10 @@ class MetadataStripTests(unittest.TestCase):
         self.assertNotIn(SECRET, after)
         self.assertIn(b"PICTURE", after)
         self.assertIn(box(b"irot", b"\x01"), after)
+        # 그림 길이를 늘려 촬영 정보를 덮으면 그 내용이 그림으로 남으므로 거부한다.
+        for size in (8, 7 + len(SECRET)):
+            with self.subTest(size=size), self.assertRaises(InvalidImageError):
+                strip_metadata(heic(before.index(b"PICTURE"), picture_size=size), "image/heic")
         # 제조사 전용 상자는 비우고, 동영상은 거부한다.
         vendor = strip_metadata(before + box(b"xvnd", SECRET), "image/heic")
         self.assertEqual(vendor, after + box(b"free", b"\x00" * len(SECRET)))
@@ -427,6 +431,14 @@ class UploadMetadataTests(unittest.TestCase):
         self.assertNotIn(SECRET, files[0])
         self.assertEqual(payload["original"]["bytes"], len(files[0]))
         self.assertEqual((payload["original"]["width"], payload["original"]["height"]), (32, 48))
+
+    @unittest.skipUnless(shutil.which("sips"), "sips is macOS only")
+    def test_broken_exif_header_is_a_client_error(self) -> None:
+        photo = encode(picture(), "WEBP", exif=private_exif(6))
+        start = photo.index(b"EXIF") + 8
+        start += 6 if photo[start:start + 6] == b"Exif\x00\x00" else 0
+        status, _, files = self.upload(photo[:start] + b"XX" + photo[start + 2:])
+        self.assertEqual((status, files), (HTTPStatus.BAD_REQUEST, []))
 
     def test_original_is_not_stored_when_metadata_cannot_be_removed(self) -> None:
         with patch.object(
