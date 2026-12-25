@@ -333,6 +333,14 @@ class Deployer:
                 shutil.rmtree(candidate)
 
 
+def base_python():
+    """배포기와 release 가상환경이 쓸 기본 Python 경로. Homebrew 업그레이드 뒤에도 남는 쪽을 고른다."""
+    python = Path(sys._base_executable).resolve()
+    # Homebrew는 업그레이드하면서 Cellar/<이름>/<버전> 폴더를 지우고 opt/<이름> 링크를 새 버전으로 옮긴다.
+    stable = Path(re.sub(r"/Cellar/([^/]+)/[^/]+/", r"/opt/\1/", str(python), count=1))
+    return stable if stable.is_file() else python
+
+
 def install(root, source):
     """기존 서비스 설정/키체인 주체를 보존하고 별도 updater LaunchAgent만 추가한다."""
     if sys.platform != "darwin":
@@ -376,7 +384,7 @@ def install(root, source):
         raise RuntimeError("기존 updater plist가 있습니다. 먼저 중지/백업하세요.")
     root.mkdir(parents=True, mode=0o700)
     config = {
-        "python": str(Path(sys._base_executable).resolve()),
+        "python": str(base_python()),
         "env_file": str(env_file), "environment": environment,
         "health_url": health_url,
         "guarded": {name: digest(source / name) for name in GUARDED},

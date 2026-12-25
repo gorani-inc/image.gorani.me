@@ -6,6 +6,7 @@ import io
 import json
 import os
 import plistlib
+import shutil
 import signal
 import subprocess
 import sys
@@ -516,6 +517,52 @@ class InstallerTests(unittest.TestCase):
         self.assertEqual((self.root / "ssh-entry.sh").read_bytes(),
                          (self.source / "scripts/deploy-ssh-entry.sh").read_bytes())
         self.assertEqual((self.root / "ssh-entry.sh").stat().st_mode & 0o777, 0o700)
+
+    def install_with_base_python(self, root, python):
+        self.agent.write_bytes(self.original)
+        self.updater.unlink(missing_ok=True)
+        with patch.object(deploy.sys, "platform", "darwin"), \
+                patch.object(deploy.sys, "_base_executable", str(python)), \
+                patch.object(deploy.Deployer, "run"), patch.object(deploy.Deployer, "healthy"):
+            deploy.install(root, self.source)
+        return Path(json.loads((root / "config.json").read_text())["python"])
+
+    def test_updater_still_runs_after_homebrew_removes_the_old_python_version(self):
+        # Homebrew처럼 버전 폴더와 그것을 가리키는 opt 링크를 둔다. 가짜 Python은 자기 버전과 받은 인자를 출력한다.
+        prefix = self.home / "homebrew"
+        kegs, opt = prefix / "Cellar/python@3.12", prefix / "opt/python@3.12"
+        opt.parent.mkdir(parents=True)
+
+        def pour(version):
+            python = kegs / version / "Frameworks/Python.framework/Versions/3.12/bin/python3.12"
+            python.parent.mkdir(parents=True)
+            python.write_text(f'#!/bin/sh\necho {version} "$@"\n')
+            python.chmod(0o700)
+            opt.unlink(missing_ok=True)
+            opt.symlink_to(f"../Cellar/python@3.12/{version}")
+            return python
+
+        recorded = self.install_with_base_python(self.root, pour("3.12.13_2"))
+        # brew upgrade: 새 버전을 넣고 opt 링크를 옮긴 뒤 옛 버전 폴더를 지운다.
+        pour("3.12.14")
+        shutil.rmtree(kegs / "3.12.13_2")
+
+        updater = subprocess.run([self.root / "auto-deploy.sh"], capture_output=True, text=True, timeout=10)
+        self.assertEqual((updater.returncode, updater.stdout, updater.stderr),
+                         (0, f"3.12.14 {self.root}/manager.py --root {self.root} sync\n", ""))
+        # release 가상환경도 같은 경로의 Python으로 만든다.
+        self.assertTrue(recorded.is_file(), recorded)
+
+    def test_python_without_a_homebrew_opt_link_is_recorded_as_resolved(self):
+        for name in ("Python.framework/Versions/3.12", "Cellar/python@3.12/3.12.13_2"):
+            with self.subTest(name=name):
+                python = self.home / name / "bin/python3.12"
+                python.parent.mkdir(parents=True)
+                python.touch()
+                link = python.with_name("python3")
+                link.symlink_to(python.name)
+                root = self.home / f"deployment-{name.split('/')[0]}"
+                self.assertEqual(self.install_with_base_python(root, link), python)
 
     def test_old_python_is_rejected_before_installation(self):
         with patch.object(deploy.sys, "platform", "darwin"), \
