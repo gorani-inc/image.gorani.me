@@ -135,6 +135,26 @@ class MetadataStripTests(unittest.TestCase):
                 self.assertEqual(len(after), len(before))
                 self.assert_clean(before, after, 6)
 
+    def test_tiff_drops_unreferenced_data_and_embedded_previews(self) -> None:
+        plain = encode(picture(), "TIFF")
+        preview = encode(picture(), "JPEG", exif=private_exif())
+        # 첫 디렉터리를 파일 끝에 다시 써서 미리보기(513·514)와 빈 설명 태그(개수 0)를 더한다.
+        offset = struct.unpack_from("<I", plain, 4)[0]
+        count = struct.unpack_from("<H", plain, offset)[0]
+        entries = plain[offset + 2:offset + 2 + count * 12]
+        entries += struct.pack("<HHII", 513, 4, 1, len(plain)) + struct.pack("<HHII", 514, 4, 1, len(preview))
+        entries += struct.pack("<HHII", 270, 2, 0, 0)
+        before = bytearray(plain + preview + SECRET)
+        struct.pack_into("<I", before, 4, len(before))
+        before += struct.pack("<H", count + 3) + entries + b"\x00" * 4 + SECRET
+        after = strip_metadata(bytes(before), "image/tiff")
+        self.assert_clean(bytes(before), after)
+        self.assertNotIn(preview[:20], after)
+
+    def test_tiff_with_embedded_jpeg_streams_is_rejected(self) -> None:
+        with self.assertRaises(InvalidImageError):
+            strip_metadata(encode(picture(), "TIFF", compression="jpeg"), "image/tiff")
+
     @unittest.skipUnless(shutil.which("sips"), "sips is macOS only")
     def test_heic_blanks_exif_and_stays_decodable(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
@@ -156,6 +176,43 @@ class MetadataStripTests(unittest.TestCase):
             self.assertEqual(
                 frames(convert("png", "a.heic", "a.png")), frames(convert("png", "b.heic", "b.png"))
             )
+
+    def test_heic_keeps_only_known_picture_items(self) -> None:
+        def box(kind: bytes, body: bytes) -> bytes:
+            return struct.pack(">I4s", len(body) + 8, kind) + body
+
+        def heic(offset: int) -> bytes:
+            entries = b"".join(
+                box(b"infe", struct.pack(">IHH4s", 0x02000000, number, 0, kind) + SECRET + b"\x00")
+                for number, kind in enumerate((b"hvc1", b"Exif", b"xprv"), 1)
+            )
+            locations = b"".join(
+                struct.pack(">HHHII", number, 0, 1, offset + start, size)
+                for number, start, size in ((1, 0, 7), (2, 7, len(SECRET)), (3, 7 + len(SECRET), len(SECRET)))
+            )
+            meta = b"\x00" * 4 + b"".join((
+                box(b"hdlr", b"\x00" * 8 + b"pict" + b"\x00" * 12 + SECRET),
+                box(b"iinf", b"\x00" * 4 + struct.pack(">H", 3) + entries),
+                box(b"iloc", b"\x00" * 4 + b"\x44\x00" + struct.pack(">H", 3) + locations),
+                box(b"iprp", box(b"ipco", box(b"irot", b"\x01") + box(b"udes", SECRET)) + box(b"ipma", b"\x00" * 8)),
+                box(b"uuid", SECRET),
+            ))
+            return box(b"ftyp", b"heic\x00\x00\x00\x00") + box(b"meta", meta) + box(
+                b"mdat", b"PICTURE" + SECRET * 3
+            )
+
+        before = heic(heic(0).index(b"PICTURE"))
+        after = strip_metadata(before, "image/heic")
+        self.assertEqual(len(after), len(before))
+        self.assertNotIn(SECRET, after)
+        self.assertIn(b"PICTURE", after)
+        self.assertIn(box(b"irot", b"\x01"), after)
+        with self.assertRaises(InvalidImageError):
+            strip_metadata(before + box(b"moov", SECRET), "image/heic")
+
+    def test_gif_without_a_trailer_is_still_accepted(self) -> None:
+        gif = encode(picture().convert("P"), "GIF")
+        self.assertEqual(strip_metadata(gif[:-1], "image/gif"), strip_metadata(gif, "image/gif"))
 
     def test_truncated_files_are_rejected_without_other_errors(self) -> None:
         samples = {

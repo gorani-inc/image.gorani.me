@@ -25,9 +25,18 @@ _TIFF_TYPE_SIZES = {1: 1, 2: 1, 3: 2, 4: 4, 5: 8, 6: 1, 7: 1, 8: 2, 9: 4, 10: 8,
 _TIFF_KEEP = frozenset(
     {254, 255, 256, 257, 258, 259, 262, 263, 264, 265, 266, 273, 274, 277, 278, 279, 280, 281, 282, 283,
      284, 290, 291, 292, 293, 296, 301, 317, 318, 319, 320, 321, 322, 323, 324, 325, 332, 334, 336, 338,
-     339, 340, 341, 347, 529, 530, 531, 532, 34675}
+     339, 340, 341, 529, 530, 531, 532, 34675}
 )
-_TIFF_CHILD_IFDS = frozenset({330, 34665, 34853, 40965})
+# 안에 다시 EXIF 를 담을 수 있는 JPEG 계열 압축은 받지 않는다.
+_TIFF_COMPRESSIONS = frozenset({1, 2, 3, 4, 5, 8, 32773, 32946, 34925, 50000})
+_TIFF_DATA_TAGS = ((273, 279), (324, 325))
+# 화면에 보이는 그림과 그 구성·보조 그림(투명도·깊이·밝기). 나머지 항목은 비운다.
+_HEIC_KEEP_ITEMS = frozenset({b"hvc1", b"grid", b"iden", b"iovl", b"tmap"})
+_HEIC_KEEP_META = frozenset({b"hdlr", b"pitm", b"iinf", b"iloc", b"iref", b"iprp", b"idat", b"dinf", b"grpl"})
+_HEIC_KEEP_PROPERTIES = frozenset(
+    {b"hvcC", b"ispe", b"colr", b"pixi", b"irot", b"imir", b"clap", b"pasp", b"auxC", b"rloc", b"lsel",
+     b"clli", b"mdcv", b"amve", b"cclv", b"lhvC", b"oinf", b"tols"}
+)
 
 
 def strip_metadata(data: bytes, content_type: str, orientation: int = 1) -> bytes:
@@ -195,7 +204,11 @@ def _strip_gif(data: bytes, _orientation: int) -> bytes:
         raise InvalidImageError("Invalid GIF header")
     position = 13 + (3 << ((data[10] & 7) + 1) if data[10] & 0x80 else 0)
     output = [data[:position]]
+    has_image = False
     while True:
+        if has_image and position == len(data):
+            # 종료 표시만 빠진 파일은 디코더가 읽으므로 받는다.
+            return b"".join((*output, b"\x3b"))
         start = position
         kind = data[position]
         if kind == 0x3B:
@@ -204,7 +217,7 @@ def _strip_gif(data: bytes, _orientation: int) -> bytes:
             flags = data[position + 9]
             position += 10 + (3 << ((flags & 7) + 1) if flags & 0x80 else 0)
             position = _gif_subblocks_end(data, position + 1)
-            keep = True
+            keep = has_image = True
         elif kind == 0x21:
             label = data[position + 1]
             position = _gif_subblocks_end(data, position + 2)
@@ -220,46 +233,57 @@ def _strip_gif(data: bytes, _orientation: int) -> bytes:
 
 
 def _strip_tiff(data: bytes, _orientation: int) -> bytes:
-    """태그 목록과 값을 제자리에서 지운다. 그림 데이터의 위치는 바뀌지 않는다."""
+    """빈 파일에 남길 태그와 그림 데이터만 같은 위치로 옮긴다. 가리키는 곳이 없던 자투리도 남지 않는다."""
     order = {b"II": "<", b"MM": ">"}.get(data[:2])
     if order is None or struct.unpack_from(order + "H", data, 2)[0] != 42:
         raise InvalidImageError("Unsupported TIFF header")
-    output = bytearray(data)
+    output = bytearray(len(data))
+    output[:8] = data[:8]
+
+    def keep(start: int, size: int) -> None:
+        if start > len(data):
+            raise InvalidImageError("Invalid TIFF data range")
+        end = min(start + size, len(data))
+        output[start:end] = data[start:end]
+
     seen: set[int] = set()
-
-    def clean(offset: int, *, keep_image: bool) -> None:
-        while offset:
-            if offset in seen:
-                raise InvalidImageError("Repeated TIFF directory")
-            seen.add(offset)
-            count = struct.unpack_from(order + "H", data, offset)[0]
-            end = offset + 2 + count * 12
-            following = struct.unpack_from(order + "I", data, end)[0]
-            kept: list[bytes] = []
-            for index in range(count):
-                start = offset + 2 + index * 12
-                tag, kind, amount = struct.unpack_from(order + "HHI", data, start)
-                if keep_image and tag in _TIFF_KEEP:
-                    kept.append(data[start:start + 12])
-                    continue
-                size = _TIFF_TYPE_SIZES.get(kind, 0) * amount
-                value = start + 8 if size <= 4 else struct.unpack_from(order + "I", data, start + 8)[0]
-                if size == 0 or value + size > len(data):
+    offset = struct.unpack_from(order + "I", data, 4)[0]
+    while offset:
+        if offset in seen:
+            raise InvalidImageError("Repeated TIFF directory")
+        seen.add(offset)
+        count = struct.unpack_from(order + "H", data, offset)[0]
+        end = offset + 2 + count * 12
+        following = struct.unpack_from(order + "I", data, end)[0]
+        entries: list[bytes] = []
+        numbers: dict[int, tuple[int, ...]] = {}
+        for start in range(offset + 2, end, 12):
+            tag, kind, amount = struct.unpack_from(order + "HHI", data, start)
+            if tag not in _TIFF_KEEP or amount == 0:
+                continue
+            if kind not in _TIFF_TYPE_SIZES:
+                raise InvalidImageError("Invalid TIFF tag type")
+            size = _TIFF_TYPE_SIZES[kind] * amount
+            value = start + 8
+            if size > 4:
+                value = struct.unpack_from(order + "I", data, start + 8)[0]
+                if value + size > len(data):
                     raise InvalidImageError("Invalid TIFF tag value")
-                if tag in _TIFF_CHILD_IFDS:
-                    if kind not in {4, 13}:
-                        raise InvalidImageError("Invalid TIFF directory pointer")
-                    for child in struct.unpack_from(f"{order}{amount}I", data, value):
-                        clean(child, keep_image=False)
-                output[value:value + size] = bytes(size)
-            directory = b"".join(kept)
-            tail = struct.pack(order + "I", following if keep_image else 0)
-            output[offset:end + 4] = (
-                struct.pack(order + "H", len(kept)) + directory + tail
-            ).ljust(end + 4 - offset, b"\x00")
-            offset = following
-
-    clean(struct.unpack_from(order + "I", data, 4)[0], keep_image=True)
+                keep(value, size)
+            if kind in {3, 4}:
+                numbers[tag] = struct.unpack_from(f"{order}{amount}{'H' if kind == 3 else 'I'}", data, value)
+            entries.append(data[start:start + 12])
+        if numbers.get(259, (1,))[0] not in _TIFF_COMPRESSIONS:
+            raise InvalidImageError("Unsupported TIFF compression")
+        for offsets_tag, sizes_tag in _TIFF_DATA_TAGS:
+            offsets, sizes = numbers.get(offsets_tag, ()), numbers.get(sizes_tag, ())
+            if len(offsets) != len(sizes):
+                raise InvalidImageError("Invalid TIFF image data table")
+            for start, size in zip(offsets, sizes):
+                keep(start, size)
+        directory = struct.pack(order + "H", len(entries)) + b"".join(entries) + struct.pack(order + "I", following)
+        output[offset:end + 4] = directory.ljust(end + 4 - offset, b"\x00")
+        offset = following
     return bytes(output)
 
 
@@ -278,39 +302,75 @@ def _iso_boxes(data: bytes, position: int, limit: int):
 
 
 def _strip_heic(data: bytes, _orientation: int) -> bytes:
-    """EXIF·XMP 항목의 내용을 제자리에서 비운다. 회전은 별도 속성(irot)이라 그대로 남는다."""
-    output = bytearray(data)
-    meta_found = False
+    """빈 파일에 그림 항목만 같은 위치로 옮긴다. 회전은 그림 속성(irot)이라 그대로 남는다."""
+    output = bytearray(len(data))
+    meta: tuple[int, int] | None = None
     for kind, start, body, end in _iso_boxes(data, 0, len(data)):
-        if kind == b"meta":
-            meta_found = True
-            _blank_heic_items(data, output, body + 4, end)
-        elif kind not in {b"ftyp", b"mdat", b"free", b"skip"}:
+        output[start:body] = data[start:body]
+        if kind == b"ftyp":
+            output[body:end] = data[body:end]
+        elif kind == b"meta" and meta is None:
+            meta = (body, end)
+        elif kind not in {b"mdat", b"free", b"skip"}:
             # 연속 촬영·동영상(moov)과 제조사 전용 상자는 안을 확인할 수 없다.
             raise InvalidImageError("Unsupported HEIC structure")
-        elif kind in {b"free", b"skip"}:
-            output[body:end] = bytes(end - body)
-    if not meta_found:
+    if meta is None:
         raise InvalidImageError("Missing HEIC metadata box")
+    _copy_heic_meta(data, output, *meta)
     return bytes(output)
 
 
-def _blank_heic_items(data: bytes, output: bytearray, start: int, limit: int) -> None:
-    boxes = {kind: (body, end) for kind, _, body, end in _iso_boxes(data, start, limit)}
-    if b"iinf" not in boxes or b"iloc" not in boxes:
+def _copy_heic_boxes(data: bytes, output: bytearray, start: int, limit: int, keep: frozenset[bytes]) -> dict:
+    """keep 에 든 상자만 옮기고 나머지는 같은 크기의 빈 상자(free)로 바꾼다. 순서와 번호는 유지된다."""
+    boxes: dict[bytes, tuple[int, int]] = {}
+    for kind, box, body, end in _iso_boxes(data, start, limit):
+        output[box:body] = data[box:body]
+        if kind in keep:
+            output[body:end] = data[body:end]
+            boxes[kind] = (body, end)
+        else:
+            output[box + 4:box + 8] = b"free"
+            output[body:end] = bytes(end - body)
+    return boxes
+
+
+def _copy_heic_meta(data: bytes, output: bytearray, start: int, limit: int) -> None:
+    output[start:start + 4] = data[start:start + 4]
+    boxes = _copy_heic_boxes(data, output, start + 4, limit, _HEIC_KEEP_META)
+    if not {b"iinf", b"iloc", b"iprp"} <= boxes.keys():
         raise InvalidImageError("Missing HEIC item tables")
+    if b"hdlr" in boxes:
+        # 처리기 종류 뒤의 이름은 만든 프로그램이 자유롭게 적는 글자다.
+        body, end = boxes[b"hdlr"]
+        output[body + 24:end] = bytes(max(end - body - 24, 0))
+    for kind, _, body, end in _iso_boxes(data, *boxes[b"iprp"]):
+        if kind == b"ipco":
+            _copy_heic_boxes(data, output, body, end, _HEIC_KEEP_PROPERTIES)
+        elif kind != b"ipma":
+            raise InvalidImageError("Unsupported HEIC property box")
+    if b"idat" in boxes:
+        body, end = boxes[b"idat"]
+        output[body:end] = bytes(end - body)
+
     body, end = boxes[b"iinf"]
-    private: set[int] = set()
-    for kind, _, entry, _ in _iso_boxes(data, body + (6 if data[body] == 0 else 8), end):
+    visible: set[int] = set()
+    for kind, _, entry, entry_end in _iso_boxes(data, body + (6 if data[body] == 0 else 8), end):
         if kind != b"infe" or data[entry] not in {2, 3}:
             raise InvalidImageError("Unsupported HEIC item entry")
         wide = data[entry] == 3
         item_id = struct.unpack_from(">I" if wide else ">H", data, entry + 4)[0]
-        item_type = data[entry + (10 if wide else 8):entry + (14 if wide else 12)]
-        if item_type in {b"Exif", b"mime", b"uri "}:
-            private.add(item_id)
+        named = entry + (14 if wide else 12)
+        if data[named - 4:named] in _HEIC_KEEP_ITEMS:
+            visible.add(item_id)
+        # 항목 이름도 자유롭게 적는 글자다.
+        output[named:entry_end] = bytes(max(entry_end - named, 0))
+    for item_id, first, last in _heic_extents(data, boxes):
+        if item_id in visible:
+            output[first:last] = data[first:last]
 
-    body, _ = boxes[b"iloc"]
+
+def _heic_extents(data: bytes, boxes: dict[bytes, tuple[int, int]]):
+    body, limit = boxes[b"iloc"]
     version = data[body]
     if version > 2:
         raise InvalidImageError("Unsupported HEIC location table")
@@ -320,37 +380,31 @@ def _blank_heic_items(data: bytes, output: bytearray, start: int, limit: int) ->
 
     def number(size: int) -> int:
         nonlocal position
-        if position + size > len(data):
+        if position + size > limit:
             raise InvalidImageError("Truncated HEIC location table")
         value = int.from_bytes(data[position:position + size], "big")
         position += size
         return value
 
-    located: set[int] = set()
     for _ in range(number(4 if version == 2 else 2)):
         item_id = number(4 if version == 2 else 2)
         method = number(2) & 15 if version else 0
         number(2)
         base = number(base_size)
+        if method == 0:
+            area_start, area_end = 0, len(data)
+        elif method == 1 and b"idat" in boxes:
+            area_start, area_end = boxes[b"idat"]
+        else:
+            raise InvalidImageError("Unsupported HEIC item location")
         for _ in range(number(2)):
             number(index_size)
-            offset, length = base + number(offset_size), number(length_size)
-            if item_id not in private:
-                continue
-            located.add(item_id)
-            if method == 1 and b"idat" in boxes:
-                area_start, area_end = boxes[b"idat"]
-            elif method == 0:
-                area_start, area_end = 0, len(data)
-            else:
-                raise InvalidImageError("Unsupported HEIC item location")
-            first = area_start + offset
-            # 길이 0 은 "끝까지"라는 뜻이라 그림까지 지울 수 있어 받지 않는다.
+            first = area_start + base + number(offset_size)
+            length = number(length_size)
+            # 길이 0 은 "끝까지"라는 뜻이라 그림이 아닌 데이터까지 남길 수 있어 받지 않는다.
             if length == 0 or first + length > area_end:
                 raise InvalidImageError("Invalid HEIC item range")
-            output[first:first + length] = bytes(length)
-    if located != private:
-        raise InvalidImageError("Missing HEIC item location")
+            yield item_id, first, first + length
 
 
 _STRIPPERS = {
