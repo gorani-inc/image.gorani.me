@@ -151,6 +151,7 @@ launchctl() {
                     capture_output=True, text=True, timeout=5,
                 )
                 self.assertEqual(result.returncode, returncode, result.stderr)
+                self.assertEqual(result.stdout.count("기다립니다"), int(stop_seconds > 0))
 
     def test_app_declares_network_volume_usage(self) -> None:
         info_path = PROJECT_ROOT / "launchd" / "GoraniImageUpload-Info.plist"

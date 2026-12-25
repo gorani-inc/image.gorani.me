@@ -99,6 +99,9 @@ chmod 600 "${plist_path}"
 # bootout은 서비스가 끝나기 전에 돌아오고, 그때 bootstrap하면 launchd가 거부한다. 최대 30초 기다린다.
 for second in {1..30}; do
   /bin/launchctl print "${domain}/${label}" >/dev/null 2>&1 || break
+  if ((second == 1)); then
+    print "기존 서비스가 끝나기를 기다립니다(최대 30초)."
+  fi
   /bin/sleep 1
 done
 bootstrap_succeeded=0
