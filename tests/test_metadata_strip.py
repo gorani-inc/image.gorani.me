@@ -198,6 +198,19 @@ class MetadataStripTests(unittest.TestCase):
                 self.assertEqual(len(after), len(before))
                 self.assert_clean(before, after, 6)
 
+    def test_jpeg_cut_before_the_scan_is_rejected_without_other_errors(self) -> None:
+        plain = encode(picture(), "JPEG", exif=private_exif(), icc_profile=b"profile" * 8)
+        adobe = b"Adobe" + struct.pack(">HHHB", 100, 0, 0, 1)
+        jpeg = plain[:2] + b"\xff\xee" + struct.pack(">H", len(adobe) + 2) + adobe + plain[2:]
+        self.assertIn(b"ICC_PROFILE", jpeg)
+        scan = jpeg.rindex(b"\xff\xda") + 2
+        scan += struct.unpack_from(">H", jpeg, scan)[0]
+        # 그림 데이터가 시작된 뒤에 잘린 파일은 받으므로, 그 앞까지만 자른다.
+        for size in range(scan):
+            with self.subTest(size=size), self.assertRaises(InvalidImageError):
+                strip_metadata(jpeg[:size], "image/jpeg")
+        strip_metadata(jpeg, "image/jpeg")
+
     def test_jpeg_keeps_colour_transform_from_a_long_adobe_segment(self) -> None:
         # 색 변환 값 0 은 YCbCr 이 아니라 RGB 라는 뜻이라, 잃으면 색이 달라진다.
         adobe = b"Adobe" + struct.pack(">HHHB", 100, 0, 0, 0)
