@@ -69,6 +69,11 @@ echo .venv >> .git/info/exclude
 git rm -r -q --cached .venv
 ```
 
+main을 받은 뒤에는 운영 checkout을 `.venv`가 커밋돼 있던 과거 커밋이나 브랜치로 전환하지 마세요. Git이 경고 없이
+`.venv`를 커밋된 파일로 바꾸고 main으로 돌아올 때 지우므로 가상환경이 깨집니다. 과거 코드는
+`git worktree add`로 만든 별도 폴더에서 확인하세요. checkout 자체를 되돌려야 하면 서비스를 멈추고 `.venv`를
+다른 곳으로 옮긴 뒤 전환하고, 새로 생긴 `.venv`를 지운 다음 옮겨 둔 것을 되돌려 놓으세요.
+
 ## 2. runner 연결
 
 비공개 `gorani-inc/self-host-runner`의 `image-upload-deploy.yml`을 main에 병합합니다.
