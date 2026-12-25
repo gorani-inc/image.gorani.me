@@ -3,7 +3,8 @@
 .env.local
 .env.*
 !.env.example
-.venv/
+# 끝에 /를 붙이면 디렉터리만 맞아, 링크로 둔 .venv가 추적 대상으로 보인다.
+.venv
 /build/
 /*.egg-info/
 /.release-sha

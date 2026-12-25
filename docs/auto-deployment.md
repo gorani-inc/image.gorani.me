@@ -34,6 +34,7 @@ CI가 단순히 아직 성공하지 않은 경우의 `적용 보류`(종료 코�
 설치하지 마세요. 기존 `.env`, 공유폴더와 PostgreSQL, 네이티브 LaunchAgent가 정상이어야 합니다.
 Python 3.11 이상, git, psql, file, sips, zsh가 필요하며 Python 기본 설치 경로를 계속 유지해야 합니다.
 기존 3.9/3.10 환경은 [0.4.0 전환 절차](deployment-hardening.md)를 먼저 확인하세요.
+`.venv`가 Git에 커밋돼 있던 checkout은 pull하기 전에 [추적을 먼저 끊으세요](#커밋된-venv의-추적-끊기).
 
 ```sh
 git switch main
@@ -46,8 +47,8 @@ chmod 600 .env
 
 설치는 서비스 plist를 백업하고 작업 디렉터리를 `current` 링크로 바꿉니다. 이 과정에 짧은
 재시작이 있습니다. `.env`는 기존 checkout에 그대로 두고 release에서 링크하므로 그 파일과
-checkout을 삭제하지 마세요. 기존 `.venv`도 건드리지 않습니다. Git에 추적되어 있는 `.venv`는
-배포 archive에서 제외하고 커밋마다 새로 만듭니다. 런타임과 빌드 의존성은
+checkout을 삭제하지 마세요. 기존 `.venv`도 건드리지 않습니다. `.venv`는 Git으로 추적하지 않으며
+release의 `.venv`는 커밋마다 새로 만듭니다. 런타임과 빌드 의존성은
 `requirements-deploy.txt`의 버전/SHA-256으로 검증하며 wheel이 없는 플랫폼에서는 실패합니다.
 프로젝트 빌드는 `--no-build-isolation --no-deps`로 추가 의존성 다운로드를 막습니다.
 
@@ -55,6 +56,23 @@ checkout을 삭제하지 마세요. 기존 `.venv`도 건드리지 않습니다.
 `sql/schema.sql`, 네이티브 Swift 런처, SSH 강제 명령 진입점을 변경할 때는 아래의 수동 업그레이드 절차를 사용합니다.
 스키마/런처/배포기 변경은 자동 배포가 거부합니다. 일반 Python 코드에 숨겨진 DB 마이그레이션까지
 감지하는 장치는 아니므로 리뷰에서 데이터 호환성을 별도로 확인해야 합니다.
+
+### 커밋된 `.venv`의 추적 끊기
+
+`git ls-files .venv`에 파일이 나오면 `.venv`가 커밋돼 있던 때의 checkout입니다. 그냥 pull하면 Git이
+거부하거나 가상환경 파일을 지우므로, main을 받기 전에 아래를 한 번 실행합니다. `.venv` 자체는 옮기거나
+바꾸지 않으므로 이 checkout에서 서비스가 실행 중이어도 멈추지 않습니다. 첫 줄은 `.venv`가 링크일 때도
+pull이 거부되지 않게 합니다.
+
+```sh
+echo .venv >> .git/info/exclude
+git rm -r -q --cached .venv
+```
+
+main을 받은 뒤에는 운영 checkout을 `.venv`가 커밋돼 있던 과거 커밋이나 브랜치로 전환하지 마세요. Git이 경고 없이
+`.venv`를 커밋된 파일로 바꾸고 main으로 돌아올 때 지우므로 가상환경이 깨집니다. 과거 코드는
+`git worktree add`로 만든 별도 폴더에서 확인하세요. checkout 자체를 되돌려야 하면 서비스를 멈추고 `.venv`를
+다른 곳으로 옮긴 뒤 전환하고, 새로 생긴 `.venv`를 지운 다음 옮겨 둔 것을 되돌려 놓으세요.
 
 ## 2. runner 연결
 
@@ -178,7 +196,8 @@ launchctl bootout "gui/$(id -u)/me.gorani.image-upload.deploy"
 자동 배포 제거/수동 업그레이드는 updater와 모든 runner가 멈춘 상태에서 합니다.
 `deploy/original-service.plist`를 기존 `~/Library/LaunchAgents/me.gorani.image-upload.plist`로
 복원하고 서비스 `bootout`/`bootstrap` 후 상태를 확인하세요. 기존 checkout을 원하는 main으로
-갱신하고 스키마/네이티브 앱 변경을 검토·백업한 뒤 필요하면 `install-launch-agent.sh`를 실행합니다.
+갱신하고(`.venv`가 커밋돼 있던 checkout은 [추적을 먼저 끊습니다](#커밋된-venv의-추적-끊기))
+스키마/네이티브 앱 변경을 검토·백업한 뒤 필요하면 `install-launch-agent.sh`를 실행합니다.
 기존 deploy 디렉터리는 삭제 대신 백업 이름으로 이동하고 새 `deploy_service.py install`로 설치합니다.
 설치 실패 시 plist는 복원되지만 진단 자료 디렉터리는 남으므로 상태 확인 전 무조건 재설치하지 마세요.
 

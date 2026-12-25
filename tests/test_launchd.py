@@ -2,6 +2,8 @@ from __future__ import annotations
 
 import os
 import plistlib
+import shlex
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -296,7 +298,20 @@ print "$requests"
                 },
             )
             environment = {**os.environ, "HOME": str(temp_home)}
-            status_script = PROJECT_ROOT / "scripts" / "service-status.sh"
+            # 상태 스크립트는 자기 프로젝트의 .venv를 쓰는데 저장소에는 .venv가 없다. 임시 프로젝트에 시험을 돌리는
+            # Python을 연결하고 검사 출력을 남겨, 검사를 실행하지 못한 경우를 연결 끊김으로 오인하지 않게 한다.
+            project = temp_home / "project"
+            status_script = project / "scripts" / "service-status.sh"
+            python_bin = project / ".venv" / "bin" / "python"
+            check_output = temp_home / "check-output"
+            for path in (status_script, python_bin):
+                path.parent.mkdir(parents=True)
+            shutil.copy(PROJECT_ROOT / "scripts" / "service-status.sh", status_script)
+            python_bin.write_text(
+                f'#!/bin/sh\nexec {shlex.quote(sys.executable)} "$@" >>{shlex.quote(str(check_output))} 2>&1\n',
+                encoding="utf-8",
+            )
+            python_bin.chmod(0o755)
 
             url_result = subprocess.run(
                 [status_script, "--health-url"],
@@ -311,6 +326,10 @@ print "$requests"
                 capture_output=True,
                 text=True,
                 env=environment,
+                cwd=PROJECT_ROOT,
+            )
+            self.assertEqual(
+                check_output.read_text(encoding="utf-8"), "expected SMB share is not mounted\n"
             )
 
         self.assertEqual(
