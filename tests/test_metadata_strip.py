@@ -169,6 +169,29 @@ class MetadataStripTests(unittest.TestCase):
         self.assert_clean(bytes(before), after)
         self.assertNotIn(preview[:20], after)
 
+    def test_tiff_whose_main_picture_is_in_a_child_directory_is_rejected(self) -> None:
+        plain = encode(picture(), "TIFF")
+        offset = struct.unpack_from("<I", plain, 4)[0]
+        count = struct.unpack_from("<H", plain, offset)[0]
+        entries = b"".join(
+            plain[start:start + 12] for start in range(offset + 2, offset + 2 + count * 12, 12)
+            if plain[start:start + 2] != struct.pack("<H", 254)
+        )
+
+        def tiff(subfile_type: int, child: bool) -> bytes:
+            added = struct.pack("<HHII", 254, 4, 1, subfile_type) + entries
+            if child:
+                added += struct.pack("<HHII", 330, 4, 1, offset)
+            data = bytearray(plain)
+            struct.pack_into("<I", data, 4, len(data))
+            return bytes(data) + struct.pack("<H", len(added) // 12) + added + b"\x00" * 4
+
+        with self.assertRaises(InvalidImageError):
+            strip_metadata(tiff(1, child=True), "image/tiff")
+        # 본 그림이 첫 디렉터리에 있으면 하위 축소본만 버리고 받는다.
+        for data in (tiff(0, child=True), tiff(1, child=False)):
+            self.assertEqual(frames(strip_metadata(data, "image/tiff")), frames(plain))
+
     def test_tiff_with_unreadable_image_tags_is_rejected(self) -> None:
         plain = encode(picture(), "TIFF")
         offset = struct.unpack_from("<I", plain, 4)[0]

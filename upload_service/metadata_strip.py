@@ -33,7 +33,7 @@ _JPEG_PICTURE_MARKERS = frozenset({*range(0xC0, 0xD0), 0xDA, 0xDB, 0xDC, 0xDD} -
 _TIFF_COMPRESSIONS = frozenset({1, 2, 3, 4, 5, 8, 32773, 32946, 34925, 50000})
 _TIFF_DATA_TAGS = ((273, 279), (324, 325))
 # 압축 방식과 그림 위치를 잘못 읽으면 검사를 지나치거나 그림이 빠진다.
-_TIFF_CHECKED_TAGS = frozenset({259, 273, 279, 324, 325})
+_TIFF_CHECKED_TAGS = frozenset({254, 255, 259, 273, 279, 324, 325})
 # 화면에 보이는 그림과 그 구성·보조 그림(투명도·깊이·밝기). 나머지 항목은 비운다.
 _HEIC_KEEP_ITEMS = frozenset({b"hvc1", b"grid", b"iden", b"iovl", b"tmap"})
 _HEIC_KEEP_META = frozenset({b"hdlr", b"pitm", b"iinf", b"iloc", b"iref", b"iprp", b"idat", b"dinf", b"grpl"})
@@ -264,8 +264,10 @@ def _strip_tiff(data: bytes, _orientation: int) -> bytes:
         following = struct.unpack_from(order + "I", data, end)[0]
         entries: list[bytes] = []
         numbers: dict[int, tuple[int, ...]] = {}
+        has_child_pictures = False
         for start in range(offset + 2, end, 12):
             tag, kind, amount = struct.unpack_from(order + "HHI", data, start)
+            has_child_pictures |= tag == 330
             if tag not in _TIFF_KEEP or amount == 0:
                 continue
             if kind not in _TIFF_TYPE_SIZES:
@@ -282,6 +284,9 @@ def _strip_tiff(data: bytes, _orientation: int) -> bytes:
             if kind in {3, 4}:
                 numbers[tag] = struct.unpack_from(f"{order}{amount}{'H' if kind == 3 else 'I'}", data, value)
             entries.append(data[start:start + 12])
+        if has_child_pictures and (numbers.get(254, (0,))[0] & 1 or numbers.get(255) == (2,)):
+            # DNG 처럼 여기에는 축소본만 있고 본 그림은 버리는 하위 디렉터리에 있다.
+            raise InvalidImageError("TIFF picture is stored in a child directory")
         if numbers.get(259, (1,))[0] not in _TIFF_COMPRESSIONS:
             raise InvalidImageError("Unsupported TIFF compression")
         if not any(numbers.get(offsets_tag) for offsets_tag, _ in _TIFF_DATA_TAGS):
