@@ -96,7 +96,11 @@ chmod 600 "${plist_path}"
 
 # 이미 설치된 작업이 있으면 안전하게 내린 후 최신 plist로 다시 등록한다.
 /bin/launchctl bootout "${domain}/${label}" >/dev/null 2>&1 || true
-/bin/sleep 1
+# bootout은 서비스가 끝나기 전에 돌아오고, 그때 bootstrap하면 launchd가 거부한다. 최대 30초 기다린다.
+for second in {1..30}; do
+  /bin/launchctl print "${domain}/${label}" >/dev/null 2>&1 || break
+  /bin/sleep 1
+done
 bootstrap_succeeded=0
 for attempt in 1 2 3; do
   if /bin/launchctl bootstrap "${domain}" "${plist_path}"; then
