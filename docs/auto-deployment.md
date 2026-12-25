@@ -202,9 +202,19 @@ launchctl bootout "gui/$(id -u)/me.gorani.image-upload.deploy"
 
 자동 배포 제거/수동 업그레이드는 updater와 모든 runner가 멈춘 상태에서 합니다.
 `deploy/original-service.plist`를 기존 `~/Library/LaunchAgents/me.gorani.image-upload.plist`로
-복원하고 서비스 `bootout`/`bootstrap` 후 상태를 확인하세요. 기존 checkout을 원하는 main으로
-갱신하고(`.venv`가 커밋돼 있던 checkout은 [추적을 먼저 끊습니다](#커밋된-venv의-추적-끊기))
-스키마/네이티브 앱 변경을 검토·백업한 뒤 필요하면 `install-launch-agent.sh`를 실행합니다.
+복원하고 아래 명령으로 서비스를 다시 등록한 뒤 상태를 확인하세요. `bootout`은 서비스가 끝나기 전에
+돌아오므로 기다리지 않고 `bootstrap`하면 `Bootstrap failed: 5`로 거부되고 서비스가 꺼진 채 남을 수 있습니다.
+
+```sh
+service="gui/$(id -u)/me.gorani.image-upload"
+launchctl bootout "$service"
+while launchctl print "$service" >/dev/null 2>&1; do sleep 1; done
+launchctl bootstrap "gui/$(id -u)" "$HOME/Library/LaunchAgents/me.gorani.image-upload.plist"
+```
+
+그다음 기존 checkout을 원하는 main으로 갱신하고(`.venv`가 커밋돼 있던 checkout은
+[추적을 먼저 끊습니다](#커밋된-venv의-추적-끊기)) 스키마/네이티브 앱 변경을 검토·백업한 뒤 필요하면
+`install-launch-agent.sh`를 실행합니다.
 기존 deploy 디렉터리는 삭제 대신 백업 이름으로 이동하고 새 `deploy_service.py install`로 설치합니다.
 설치 실패 시 plist는 복원되지만 진단 자료 디렉터리는 남으므로 상태 확인 전 무조건 재설치하지 마세요.
 

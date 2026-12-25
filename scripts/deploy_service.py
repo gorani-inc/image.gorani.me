@@ -341,6 +341,18 @@ def base_python():
     return stable if stable.is_file() else python
 
 
+def wait_until_unloaded(service, timeout=30):
+    """launchd에서 서비스가 사라질 때까지 기다린다. bootout은 그 전에 돌아오고, 그때 bootstrap하면 거부된다(exit 5).
+
+    launchd가 종료 시한을 넘긴 서비스를 강제로 끝내므로 보통 몇 초면 된다. 제한시간을 넘기면 bootstrap 결과에 맡긴다.
+    """
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        if subprocess.run(["/bin/launchctl", "print", service], capture_output=True).returncode != 0:
+            return
+        time.sleep(0.1)
+
+
 def install(root, source):
     """기존 서비스 설정/키체인 주체를 보존하고 별도 updater LaunchAgent만 추가한다."""
     if sys.platform != "darwin":
@@ -410,6 +422,7 @@ def install(root, source):
         atomic_write(agent, plistlib.dumps(service))
         deployed = Deployer(root)
         deployed.run(["/bin/launchctl", "bootout", f"{domain}/{LABEL}"])
+        wait_until_unloaded(f"{domain}/{LABEL}")
         deployed.run(["/bin/launchctl", "bootstrap", domain, agent])
         deployed.healthy("unmanaged")
         updater_change_started = True
@@ -429,6 +442,7 @@ def install(root, source):
         if service_change_started:
             atomic_write(agent, original)
             subprocess.run(["/bin/launchctl", "bootout", f"{domain}/{LABEL}"], capture_output=True)
+            wait_until_unloaded(f"{domain}/{LABEL}")
             subprocess.run(["/bin/launchctl", "bootstrap", domain, agent], capture_output=True)
         raise
     log("자동 배포 설치 완료. 로그인 시 및 5분 간격으로 main을 확인합니다.")
