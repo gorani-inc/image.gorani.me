@@ -302,6 +302,30 @@ class MetadataStripTests(unittest.TestCase):
         with self.assertRaises(InvalidImageError):
             strip_metadata(tiff(324, 325), "image/tiff")
 
+    def test_tiff_pages_sharing_a_large_piece_table_are_rejected(self) -> None:
+        pieces = 50_000
+
+        def tiff(pages: int) -> bytes:
+            tables = 8 + 16
+            data = b"II*\x00" + struct.pack("<I", tables + pieces * 8) + bytes(16)
+            data += struct.pack("<I", 8) * pieces + struct.pack("<I", 1) * pieces
+            for page in range(pages):
+                entries = ((273, 4, pieces, tables), (279, 4, pieces, tables + pieces * 4))
+                following = len(data) + 2 + len(entries) * 12 + 4 if page < pages - 1 else 0
+                data += struct.pack("<H", len(entries)) + b"".join(struct.pack("<HHII", *entry) for entry in entries)
+                data += struct.pack("<I", following)
+            return data
+
+        strip_metadata(tiff(2), "image/tiff")
+        tracemalloc.start()
+        try:
+            with self.assertRaises(InvalidImageError):
+                strip_metadata(tiff(40), "image/tiff")
+            peak = tracemalloc.get_traced_memory()[1]
+        finally:
+            tracemalloc.stop()
+        self.assertLess(peak, 60_000_000)
+
     def test_tiff_with_embedded_jpeg_streams_is_rejected(self) -> None:
         with self.assertRaises(InvalidImageError):
             strip_metadata(encode(picture(), "TIFF", compression="jpeg"), "image/tiff")

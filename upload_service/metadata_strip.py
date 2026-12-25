@@ -35,7 +35,7 @@ _TIFF_COMPRESSIONS = frozenset({1, 2, 3, 4, 5, 8, 32773, 32946, 34925, 50000})
 _TIFF_DATA_TAGS = ((273, 279), (324, 325))
 # 압축 방식과 그림 위치를 잘못 읽으면 검사를 지나치거나 그림이 빠진다.
 _TIFF_CHECKED_TAGS = frozenset({254, 255, 259, 273, 279, 324, 325})
-# 한 줄마다 나눠 저장한 큰 그림도 넘지 않는 조각 수. 개수를 부풀린 파일이 메모리를 쓰지 못하게 한다.
+# 한 줄마다 나눠 저장한 큰 그림도 넘지 않는 조각 수. 태그 하나와 파일 전체에 모두 적용한다. 개수를 부풀린 파일이 메모리를 쓰지 못하게 한다.
 _TIFF_MAX_PIECES = 200_000
 # 버리는 하위 디렉터리: 축소본·EXIF·GPS·상호 운용 정보.
 _TIFF_CHILD_DIRECTORIES = frozenset({330, 34665, 34853, 40965})
@@ -277,6 +277,8 @@ def _tiff_private_ranges(data: bytes, order: str, offsets: list[int]) -> list[tu
             value = start + 8 if size <= 4 else struct.unpack_from(order + "I", data, start + 8)[0]
             if size > 4 and not (offset in pictures and tag in _TIFF_KEEP):
                 ranges.append((value, value + size))
+                if len(ranges) > _TIFF_MAX_PIECES:
+                    raise InvalidImageError("Too many TIFF tags")
             if tag in _TIFF_CHILD_DIRECTORIES and kind in {4, 13} and value + size <= len(data):
                 if amount > _TIFF_MAX_CHILD_DIRECTORIES:
                     raise InvalidImageError("Too many TIFF directories")
@@ -319,6 +321,8 @@ def _strip_tiff(data: bytes, _orientation: int) -> bytes:
             raise InvalidImageError("Invalid TIFF data range")
         output[start:start + size] = data[start:start + size]
         kept.append((start, start + size))
+        if len(kept) > _TIFF_MAX_PIECES:
+            raise InvalidImageError("Too many TIFF image pieces")
 
     seen: set[int] = set()
     offset = struct.unpack_from(order + "I", data, 4)[0]
