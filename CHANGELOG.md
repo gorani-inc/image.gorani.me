@@ -8,7 +8,7 @@
 
 ### Removed
 
-- `.gitignore`에 있는데도 커밋돼 있던 Python 3.9용 `.venv`(파일 726개)를 Git 추적에서 뺐습니다. 링크로 둔 `.venv`도 무시하도록 `.gitignore`를 고쳤습니다. 자동 배포와 CI는 가상환경을 따로 만들므로 영향이 없습니다. 기존 checkout은 이 변경을 처음 받을 때 한 번 `mv .venv .venv.keep && git pull --ff-only; mv .venv.keep .venv`를 실행해야 쓰던 가상환경이 유지됩니다. 그냥 pull하면 Git이 거부하거나, 커밋된 가상환경 파일이 지워집니다.
+- `.gitignore`에 있는데도 커밋돼 있던 Python 3.9용 `.venv`(파일 726개)를 Git 추적에서 뺐습니다. 링크로 둔 `.venv`도 무시하도록 `.gitignore`를 고쳤습니다. 자동 배포와 CI는 가상환경을 따로 만들므로 영향이 없습니다. 기존 checkout은 이 변경을 처음 받기 전에 [`.venv`의 추적을 먼저 끊어야](docs/auto-deployment.md#커밋된-venv의-추적-끊기) 합니다. 그냥 pull하면 Git이 거부하거나, 커밋된 가상환경 파일이 지워집니다.
 
 ### Tests
 

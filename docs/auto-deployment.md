@@ -34,6 +34,7 @@ CI가 단순히 아직 성공하지 않은 경우의 `적용 보류`(종료 코�
 설치하지 마세요. 기존 `.env`, 공유폴더와 PostgreSQL, 네이티브 LaunchAgent가 정상이어야 합니다.
 Python 3.11 이상, git, psql, file, sips, zsh가 필요하며 Python 기본 설치 경로를 계속 유지해야 합니다.
 기존 3.9/3.10 환경은 [0.4.0 전환 절차](deployment-hardening.md)를 먼저 확인하세요.
+`.venv`가 Git에 커밋돼 있던 checkout은 pull하기 전에 [추적을 먼저 끊으세요](#커밋된-venv의-추적-끊기).
 
 ```sh
 git switch main
@@ -55,6 +56,18 @@ release의 `.venv`는 커밋마다 새로 만듭니다. 런타임과 빌드 의�
 `sql/schema.sql`, 네이티브 Swift 런처, SSH 강제 명령 진입점을 변경할 때는 아래의 수동 업그레이드 절차를 사용합니다.
 스키마/런처/배포기 변경은 자동 배포가 거부합니다. 일반 Python 코드에 숨겨진 DB 마이그레이션까지
 감지하는 장치는 아니므로 리뷰에서 데이터 호환성을 별도로 확인해야 합니다.
+
+### 커밋된 `.venv`의 추적 끊기
+
+`git ls-files .venv`에 파일이 나오면 `.venv`가 커밋돼 있던 때의 checkout입니다. 그냥 pull하면 Git이
+거부하거나 가상환경 파일을 지우므로, main을 받기 전에 아래를 한 번 실행합니다. `.venv` 자체는 옮기거나
+바꾸지 않으므로 이 checkout에서 서비스가 실행 중이어도 멈추지 않습니다. 첫 줄은 `.venv`가 링크일 때도
+pull이 거부되지 않게 합니다.
+
+```sh
+echo .venv >> .git/info/exclude
+git rm -r -q --cached .venv
+```
 
 ## 2. runner 연결
 
@@ -178,7 +191,8 @@ launchctl bootout "gui/$(id -u)/me.gorani.image-upload.deploy"
 자동 배포 제거/수동 업그레이드는 updater와 모든 runner가 멈춘 상태에서 합니다.
 `deploy/original-service.plist`를 기존 `~/Library/LaunchAgents/me.gorani.image-upload.plist`로
 복원하고 서비스 `bootout`/`bootstrap` 후 상태를 확인하세요. 기존 checkout을 원하는 main으로
-갱신하고 스키마/네이티브 앱 변경을 검토·백업한 뒤 필요하면 `install-launch-agent.sh`를 실행합니다.
+갱신하고(`.venv`가 커밋돼 있던 checkout은 [추적을 먼저 끊습니다](#커밋된-venv의-추적-끊기))
+스키마/네이티브 앱 변경을 검토·백업한 뒤 필요하면 `install-launch-agent.sh`를 실행합니다.
 기존 deploy 디렉터리는 삭제 대신 백업 이름으로 이동하고 새 `deploy_service.py install`로 설치합니다.
 설치 실패 시 plist는 복원되지만 진단 자료 디렉터리는 남으므로 상태 확인 전 무조건 재설치하지 마세요.
 
