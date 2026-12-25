@@ -60,6 +60,36 @@ def frames(data: bytes) -> list[bytes]:
         return result
 
 
+def box(kind: bytes, body: bytes) -> bytes:
+    return struct.pack(">I4s", len(body) + 8, kind) + body
+
+
+def heic(offset: int, extra: bytes = b"", picture_size: int = 7,
+         primary: int = 1, sizes: bytes = b"\x44\x00", copies: int = 0,
+         derived: tuple[bytes, ...] = ()) -> bytes:
+    entries = b"".join(
+        box(b"infe", struct.pack(">IHH4s", 0x02000000, number, 0, kind) + SECRET + b"\x00")
+        for number, kind in enumerate((b"hvc1", b"Exif", b"xprv", *derived), 1)
+    )
+    locations = b"".join(
+        struct.pack(">HHHII", number, 0, 1, offset + start, size)
+        for number, start, size in ((1, 0, picture_size), (2, 7, len(SECRET)), (3, 7 + len(SECRET), len(SECRET)))
+    )
+    locations += struct.pack(">HHH", 4, 0, copies) + struct.pack(">II", offset, 1) * copies if copies else b""
+    meta = b"\x00" * 4 + b"".join((
+        box(b"pitm", b"\x00" * 4 + struct.pack(">H", primary)),
+        box(b"hdlr", b"\x00" * 8 + b"pict" + b"\x00" * 12 + SECRET),
+        box(b"iinf", b"\x00" * 4 + struct.pack(">H", 3 + len(derived)) + entries),
+        box(b"iloc", b"\x00" * 4 + sizes + struct.pack(">H", 4 if copies else 3) + locations),
+        box(b"iprp", box(b"ipco", box(b"irot", b"\x01") + box(b"udes", SECRET)) + box(b"ipma", b"\x00" * 8)),
+        box(b"uuid", SECRET),
+        extra,
+    ))
+    return box(b"ftyp", b"heic\x00\x00\x00\x00") + box(b"meta", meta) + box(
+        b"mdat", b"PICTURE" + SECRET * 3
+    )
+
+
 class MetadataStripTests(unittest.TestCase):
     def assert_clean(self, before: bytes, after: bytes, orientation: int = 1) -> None:
         self.assertIn(SECRET, before)
@@ -353,34 +383,6 @@ class MetadataStripTests(unittest.TestCase):
             )
 
     def test_heic_keeps_only_known_picture_items(self) -> None:
-        def box(kind: bytes, body: bytes) -> bytes:
-            return struct.pack(">I4s", len(body) + 8, kind) + body
-
-        def heic(offset: int, extra: bytes = b"", picture_size: int = 7,
-                 primary: int = 1, sizes: bytes = b"\x44\x00", copies: int = 0,
-                 derived: tuple[bytes, ...] = ()) -> bytes:
-            entries = b"".join(
-                box(b"infe", struct.pack(">IHH4s", 0x02000000, number, 0, kind) + SECRET + b"\x00")
-                for number, kind in enumerate((b"hvc1", b"Exif", b"xprv", *derived), 1)
-            )
-            locations = b"".join(
-                struct.pack(">HHHII", number, 0, 1, offset + start, size)
-                for number, start, size in ((1, 0, picture_size), (2, 7, len(SECRET)), (3, 7 + len(SECRET), len(SECRET)))
-            )
-            locations += struct.pack(">HHH", 4, 0, copies) + struct.pack(">II", offset, 1) * copies if copies else b""
-            meta = b"\x00" * 4 + b"".join((
-                box(b"pitm", b"\x00" * 4 + struct.pack(">H", primary)),
-                box(b"hdlr", b"\x00" * 8 + b"pict" + b"\x00" * 12 + SECRET),
-                box(b"iinf", b"\x00" * 4 + struct.pack(">H", 3 + len(derived)) + entries),
-                box(b"iloc", b"\x00" * 4 + sizes + struct.pack(">H", 4 if copies else 3) + locations),
-                box(b"iprp", box(b"ipco", box(b"irot", b"\x01") + box(b"udes", SECRET)) + box(b"ipma", b"\x00" * 8)),
-                box(b"uuid", SECRET),
-                extra,
-            ))
-            return box(b"ftyp", b"heic\x00\x00\x00\x00") + box(b"meta", meta) + box(
-                b"mdat", b"PICTURE" + SECRET * 3
-            )
-
         before = heic(heic(0).index(b"PICTURE"))
         after = strip_metadata(before, "image/heic")
         self.assertEqual(len(after), len(before))
@@ -450,6 +452,17 @@ class MetadataStripTests(unittest.TestCase):
             with self.assertRaises(InvalidImageError):
                 strip_metadata(broken, "image/heic")
 
+    def test_heic_tables_cut_short_are_rejected_without_other_errors(self) -> None:
+        # 파일만 자르면 바깥 상자 크기에서 먼저 걸리므로, meta 크기를 맞춰 표 안쪽이 잘린 경우를 만든다.
+        data = heic(heic(0).index(b"PICTURE"))
+        start = data.index(b"meta") - 4
+        end = data.index(b"mdat") - 4
+        for cut in range(start + 8, end):
+            with self.subTest(cut=cut), self.assertRaises(InvalidImageError):
+                strip_metadata(
+                    data[:start] + struct.pack(">I", cut - start) + data[start + 4:cut] + data[end:], "image/heic"
+                )
+
     def test_gif_without_a_trailer_is_still_accepted(self) -> None:
         gif = encode(picture().convert("P"), "GIF")
         self.assertEqual(strip_metadata(gif[:-1], "image/gif"), strip_metadata(gif, "image/gif"))
@@ -460,7 +473,7 @@ class MetadataStripTests(unittest.TestCase):
             "image/webp": encode(picture(), "WEBP", exif=private_exif()),
             "image/gif": encode(picture().convert("P"), "GIF"),
             "image/tiff": encode(picture(), "TIFF", exif=private_exif()),
-            "image/heic": b"\x00\x00\x00\x10ftypheic\x00\x00\x00\x00",
+            "image/heic": heic(heic(0).index(b"PICTURE")),
         }
         for content_type, data in samples.items():
             for size in range(0, len(data) - 1, max(1, len(data) // 200)):
