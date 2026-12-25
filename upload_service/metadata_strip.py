@@ -32,6 +32,8 @@ _JPEG_PICTURE_MARKERS = frozenset({*range(0xC0, 0xD0), 0xDA, 0xDB, 0xDC, 0xDD} -
 # 안에 다시 EXIF 를 담을 수 있는 JPEG 계열 압축은 받지 않는다.
 _TIFF_COMPRESSIONS = frozenset({1, 2, 3, 4, 5, 8, 32773, 32946, 34925, 50000})
 _TIFF_DATA_TAGS = ((273, 279), (324, 325))
+# 압축 방식과 그림 위치를 잘못 읽으면 검사를 지나치거나 그림이 빠진다.
+_TIFF_CHECKED_TAGS = frozenset({259, 273, 279, 324, 325})
 # 화면에 보이는 그림과 그 구성·보조 그림(투명도·깊이·밝기). 나머지 항목은 비운다.
 _HEIC_KEEP_ITEMS = frozenset({b"hvc1", b"grid", b"iden", b"iovl", b"tmap"})
 _HEIC_KEEP_META = frozenset({b"hdlr", b"pitm", b"iinf", b"iloc", b"iref", b"iprp", b"idat", b"dinf", b"grpl"})
@@ -275,11 +277,15 @@ def _strip_tiff(data: bytes, _orientation: int) -> bytes:
                 if value + size > len(data):
                     raise InvalidImageError("Invalid TIFF tag value")
                 keep(value, size)
+            if tag in _TIFF_CHECKED_TAGS and (kind not in {3, 4} or tag in numbers):
+                raise InvalidImageError("Invalid TIFF image tag")
             if kind in {3, 4}:
                 numbers[tag] = struct.unpack_from(f"{order}{amount}{'H' if kind == 3 else 'I'}", data, value)
             entries.append(data[start:start + 12])
         if numbers.get(259, (1,))[0] not in _TIFF_COMPRESSIONS:
             raise InvalidImageError("Unsupported TIFF compression")
+        if not any(numbers.get(offsets_tag) for offsets_tag, _ in _TIFF_DATA_TAGS):
+            raise InvalidImageError("Missing TIFF image data")
         for offsets_tag, sizes_tag in _TIFF_DATA_TAGS:
             offsets, sizes = numbers.get(offsets_tag, ()), numbers.get(sizes_tag, ())
             if len(offsets) != len(sizes):
@@ -349,6 +355,10 @@ def _copy_heic_meta(
     data: bytes, output: bytearray, start: int, limit: int, pictures: list[tuple[int, int]]
 ) -> None:
     output[start:start + 4] = data[start:start + 4]
+    kinds = [kind for kind, *_ in _iso_boxes(data, start + 4, limit) if kind in _HEIC_KEEP_META]
+    if len(kinds) != len(set(kinds)):
+        # 아래에서 비우는 이름과 데이터는 종류마다 하나만 다룬다.
+        raise InvalidImageError("Repeated HEIC metadata box")
     boxes = _copy_heic_boxes(data, output, start + 4, limit, _HEIC_KEEP_META)
     if not {b"iinf", b"iloc", b"iprp"} <= boxes.keys():
         raise InvalidImageError("Missing HEIC item tables")

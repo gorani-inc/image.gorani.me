@@ -169,6 +169,29 @@ class MetadataStripTests(unittest.TestCase):
         self.assert_clean(bytes(before), after)
         self.assertNotIn(preview[:20], after)
 
+    def test_tiff_with_unreadable_image_tags_is_rejected(self) -> None:
+        plain = encode(picture(), "TIFF")
+        offset = struct.unpack_from("<I", plain, 4)[0]
+        starts = {
+            struct.unpack_from("<H", plain, start)[0]: start
+            for start in range(offset + 2, offset + 2 + struct.unpack_from("<H", plain, offset)[0] * 12, 12)
+        }
+
+        def changed(*edits: tuple[int, int, int]) -> bytes:
+            data = bytearray(plain)
+            for tag, position, value in edits:
+                struct.pack_into("<H", data, starts[tag] + position, value)
+            return bytes(data)
+
+        for name, data in {
+            "compression is not a number": changed((259, 2, 1)),
+            "image tables are not numbers": changed((273, 2, 7), (279, 2, 7)),
+            "image tables are missing": changed((273, 0, 270), (279, 0, 271)),
+            "compression is repeated": changed((262, 0, 259)),
+        }.items():
+            with self.subTest(name), self.assertRaises(InvalidImageError):
+                strip_metadata(data, "image/tiff")
+
     def test_tiff_with_embedded_jpeg_streams_is_rejected(self) -> None:
         with self.assertRaises(InvalidImageError):
             strip_metadata(encode(picture(), "TIFF", compression="jpeg"), "image/tiff")
@@ -199,7 +222,7 @@ class MetadataStripTests(unittest.TestCase):
         def box(kind: bytes, body: bytes) -> bytes:
             return struct.pack(">I4s", len(body) + 8, kind) + body
 
-        def heic(offset: int) -> bytes:
+        def heic(offset: int, extra: bytes = b"") -> bytes:
             entries = b"".join(
                 box(b"infe", struct.pack(">IHH4s", 0x02000000, number, 0, kind) + SECRET + b"\x00")
                 for number, kind in enumerate((b"hvc1", b"Exif", b"xprv"), 1)
@@ -214,6 +237,7 @@ class MetadataStripTests(unittest.TestCase):
                 box(b"iloc", b"\x00" * 4 + b"\x44\x00" + struct.pack(">H", 3) + locations),
                 box(b"iprp", box(b"ipco", box(b"irot", b"\x01") + box(b"udes", SECRET)) + box(b"ipma", b"\x00" * 8)),
                 box(b"uuid", SECRET),
+                extra,
             ))
             return box(b"ftyp", b"heic\x00\x00\x00\x00") + box(b"meta", meta) + box(
                 b"mdat", b"PICTURE" + SECRET * 3
@@ -228,6 +252,12 @@ class MetadataStripTests(unittest.TestCase):
         # 제조사 전용 상자는 비우고, 동영상은 거부한다.
         vendor = strip_metadata(before + box(b"xvnd", SECRET), "image/heic")
         self.assertEqual(vendor, after + box(b"free", b"\x00" * len(SECRET)))
+        for repeated in (box(b"idat", SECRET) * 2, box(b"hdlr", b"\x00" * 24 + SECRET)):
+            offset = heic(0, repeated).index(b"PICTURE")
+            with self.assertRaises(InvalidImageError):
+                strip_metadata(heic(offset, repeated), "image/heic")
+        single = box(b"idat", SECRET)
+        self.assertNotIn(SECRET, strip_metadata(heic(heic(0, single).index(b"PICTURE"), single), "image/heic"))
         # 그림이 비운 상자를 가리키면 지운 내용이 되살아나므로 거부한다.
         outside = heic(len(before) + 8) + box(b"xvnd", SECRET * 4)
         for broken in (before + box(b"moov", SECRET), outside):
