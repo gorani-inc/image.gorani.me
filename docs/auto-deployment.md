@@ -46,8 +46,8 @@ chmod 600 .env
 
 설치는 서비스 plist를 백업하고 작업 디렉터리를 `current` 링크로 바꿉니다. 이 과정에 짧은
 재시작이 있습니다. `.env`는 기존 checkout에 그대로 두고 release에서 링크하므로 그 파일과
-checkout을 삭제하지 마세요. 기존 `.venv`도 건드리지 않습니다. Git에 추적되어 있는 `.venv`는
-배포 archive에서 제외하고 커밋마다 새로 만듭니다. 런타임과 빌드 의존성은
+checkout을 삭제하지 마세요. 기존 `.venv`도 건드리지 않습니다. `.venv`는 Git으로 추적하지 않으며
+release의 `.venv`는 커밋마다 새로 만듭니다. 런타임과 빌드 의존성은
 `requirements-deploy.txt`의 버전/SHA-256으로 검증하며 wheel이 없는 플랫폼에서는 실패합니다.
 프로젝트 빌드는 `--no-build-isolation --no-deps`로 추가 의존성 다운로드를 막습니다.
 
