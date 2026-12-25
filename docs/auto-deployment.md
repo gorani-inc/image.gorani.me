@@ -33,6 +33,8 @@ CI가 단순히 아직 성공하지 않은 경우의 `적용 보류`(종료 코�
 먼저 이 PR을 main에 병합하고, 기존 운영 checkout에서 아래를 실행합니다. 개발 worktree에서
 설치하지 마세요. 기존 `.env`, 공유폴더와 PostgreSQL, 네이티브 LaunchAgent가 정상이어야 합니다.
 Python 3.11 이상, git, psql, file, sips, zsh가 필요하며 Python 기본 설치 경로를 계속 유지해야 합니다.
+Homebrew Python은 업그레이드하면 지워지는 버전 폴더 대신 `opt` 경로로 기록하므로 `brew upgrade` 뒤에도
+배포기가 동작합니다. `python@3.12`처럼 배포기가 쓰는 Python 자체를 제거하면 다시 설치해야 합니다.
 기존 3.9/3.10 환경은 [0.4.0 전환 절차](deployment-hardening.md)를 먼저 확인하세요.
 `.venv`가 Git에 커밋돼 있던 checkout은 pull하기 전에 [추적을 먼저 끊으세요](#커밋된-venv의-추적-끊기).
 
@@ -143,6 +145,9 @@ curl -i http://127.0.0.1:8080/healthz
 - `적용 보류`: 아직 최신 main CI가 성공하지 않았음. **배포 성공이라는 뜻이 아님.**
 - `자동 배포 실패`: 기존 버전 유지 또는 journal 기반 복구. 전환 전 준비 실패는 다음 주기에 재시도하지만,
   활성화 실패 커밋은 아래 `retry` 명령으로 차단을 해제하거나 새 main 커밋이 생기기 전까지 재시도하지 않음.
+- `no such file or directory: …/Cellar/…`: Homebrew 업그레이드로 지워진 Python을 이전 버전 배포기가 찾는 상태.
+  서비스는 마지막 release로 계속 동작하지만 자동 배포는 멈춤. 아래 수동 업그레이드로 배포기를 다시 설치.
+  `deploy/auto-deploy.sh`에 `Cellar` 경로가 있으면 이전 버전 배포기이므로 미리 확인할 수 있음.
 
 `/healthz`의 JSON은 그대로 `{"status":"ok"}`입니다. `X-Image-Release`, `X-Image-Pid`,
 `Cache-Control: no-store`가 추가되며 관리 배포 밖에서는 release가 `unmanaged`입니다.

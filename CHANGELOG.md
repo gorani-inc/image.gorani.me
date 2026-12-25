@@ -10,6 +10,10 @@
 
 - `.gitignore`에 있는데도 커밋돼 있던 Python 3.9용 `.venv`(파일 726개)를 Git 추적에서 뺐습니다. 링크로 둔 `.venv`도 무시하도록 `.gitignore`를 고쳤습니다. 자동 배포와 CI는 가상환경을 따로 만들므로 영향이 없습니다. 기존 checkout은 이 변경을 처음 받기 전에 [`.venv`의 추적을 먼저 끊어야](docs/auto-deployment.md#커밋된-venv의-추적-끊기) 합니다. 그냥 pull하면 Git이 거부하거나, 커밋된 가상환경 파일이 지워집니다.
 
+### Fixed
+
+- 자동 배포 설치가 Homebrew Python을 업그레이드하면 지워지는 버전 폴더(`Cellar/python@3.12/<버전>`) 대신 `opt` 경로로 기록합니다. 버전 폴더로 기록하면 `brew upgrade`가 그 폴더를 지울 때 자동 배포가 멈춥니다. 이미 설치한 배포기에는 [수동 업그레이드](docs/auto-deployment.md#실패-보존과-수동-복구)로 다시 설치해야 적용됩니다.
+
 ### Tests
 
 - DB 통합 시험 2개를 CI의 Ubuntu 작업(`db`)에서 실행합니다. macOS 러너에는 PostgreSQL이 없어 CI에서 건너뛰고 있었습니다. PostgreSQL 실행 파일이 없으면 건너뛰지 않고 작업이 실패하며, 자동 배포는 이 작업까지 성공해야 진행합니다.
