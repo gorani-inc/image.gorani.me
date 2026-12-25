@@ -248,6 +248,38 @@ class MetadataStripTests(unittest.TestCase):
             with self.subTest(name), self.assertRaises(InvalidImageError):
                 strip_metadata(data, "image/tiff")
 
+    def test_tiff_whose_picture_range_covers_private_data_is_rejected(self) -> None:
+        for name, exif in {"description": Image.Exif(), "gps": private_exif()}.items():
+            exif[270] = SECRET.decode()
+            plain = encode(picture(), "TIFF", exif=exif)
+            offset = struct.unpack_from("<I", plain, 4)[0]
+            entries = {
+                struct.unpack_from("<H", plain, start)[0]: start
+                for start in range(offset + 2, offset + 2 + struct.unpack_from("<H", plain, offset)[0] * 12, 12)
+            }
+            self.assertNotIn(SECRET, strip_metadata(plain, "image/tiff"))
+            # 그림을 파일 처음으로 옮겨 뒤의 정보를 덮게 하거나, 파일 끝을 넘게 한다.
+            for start, size in ((8, len(plain) - 8), (8, len(plain) * 2)):
+                data = bytearray(plain)
+                struct.pack_into("<HHII", data, entries[273], 273, 4, 1, start)
+                struct.pack_into("<HHII", data, entries[279], 279, 4, 1, size)
+                with self.subTest(name, size=size), self.assertRaises(InvalidImageError):
+                    strip_metadata(bytes(data), "image/tiff")
+            # 남기는 태그의 값이 버리는 태그의 값을 가리켜도 같다. 가리키는 곳만 다른 파일은 받는다.
+            count = struct.unpack_from("<H", plain, offset)[0]
+            directory = plain[offset + 2:offset + 2 + count * 12]
+            private = struct.unpack_from("<I", plain, entries[270] + 8)[0]
+            for value, accepted in ((private, False), (len(plain), True)):
+                data = bytearray(plain) + b"\x01" * 40
+                struct.pack_into("<I", data, 4, len(data))
+                data += struct.pack("<H", count + 1) + directory + struct.pack("<HHII", 301, 3, 10, value) + b"\x00" * 4
+                with self.subTest(name, accepted=accepted):
+                    if accepted:
+                        self.assertNotIn(SECRET, strip_metadata(bytes(data), "image/tiff"))
+                    else:
+                        with self.assertRaises(InvalidImageError):
+                            strip_metadata(bytes(data), "image/tiff")
+
     def test_tiff_with_inflated_tag_counts_uses_little_memory(self) -> None:
         plain = encode(picture(), "TIFF") + bytes(4_000_000)
         offset = struct.unpack_from("<I", plain, 4)[0]
@@ -361,8 +393,7 @@ class MetadataStripTests(unittest.TestCase):
                         strip_metadata(data[:size], content_type)
                     except InvalidImageError:
                         continue
-                    # TIFF 는 태그 목록이 앞에 있으면 뒤의 그림 데이터가 잘려도 구조는 읽힌다.
-                    self.assertEqual(content_type, "image/tiff")
+                    self.fail("truncated file was accepted")
 
 
 class UploadMetadataTests(unittest.TestCase):
