@@ -63,6 +63,34 @@ class FakeClock:
         self.now += seconds
 
 
+class FakeLaunchd:
+    """launchctl 대역. 실제처럼 bootout은 바로 돌아오고, 작업은 종료가 끝날 때까지 남아 bootstrap을 막는다."""
+
+    def __init__(self, running, stop_seconds=0):
+        self.clock, self.stop_seconds = FakeClock(), stop_seconds
+        self.jobs = {deploy.LABEL: (running, None)}  # 이름: (읽어 들인 plist, 사라질 시각)
+
+    def loaded(self, label):
+        """launchd에 남아 있는 작업의 plist. 없으면 None이다."""
+        plist, gone_at = self.jobs.get(label, (None, 0))
+        return plist if gone_at is None or self.clock.now < gone_at else None
+
+    def run(self, args, **_options):
+        _launchctl, command, target, *paths = args
+        label = Path(paths[0]).stem if paths else target.rsplit("/", 1)[1]
+        plist, code = self.loaded(label), 0
+        if command == "bootstrap":
+            if plist is None:
+                self.jobs[label] = (Path(paths[0]).read_bytes(), None)
+            else:
+                code = 5
+        elif plist is None:
+            code = {"bootout": 3, "print": 113}[command]
+        elif command == "bootout" and self.jobs[label][1] is None:
+            self.jobs[label] = (plist, self.clock.now + self.stop_seconds)
+        return subprocess.CompletedProcess(args, code)
+
+
 def archive(*members):
     data = io.BytesIO()
     with tarfile.open(fileobj=data, mode="w") as handle:
@@ -500,10 +528,44 @@ class InstallerTests(unittest.TestCase):
         home.start()
         self.addCleanup(home.stop)
 
-    def test_installer_preserves_environment_and_adds_login_interval_agent(self):
+    def install(self, root, launchd=None, **healthy):
+        """launchd와 상태 확인만 대역으로 바꿔 설치한다. healthy는 상태 확인 대역의 설정이다."""
+        launchd = launchd or FakeLaunchd(self.original)
+
+        def run(_manager, args, **_options):
+            code = launchd.run(args).returncode
+            if code:
+                raise deploy.CommandFailed(args[0], code)
+
         with patch.object(deploy.sys, "platform", "darwin"), \
-                patch.object(deploy.Deployer, "run"), patch.object(deploy.Deployer, "healthy"):
-            deploy.install(self.root, self.source)
+                patch.object(deploy.Deployer, "run", run), \
+                patch.object(deploy.Deployer, "healthy", **healthy), \
+                patch.object(deploy.subprocess, "run", launchd.run), \
+                patch.object(deploy.time, "monotonic", launchd.clock.monotonic), \
+                patch.object(deploy.time, "sleep", launchd.clock.sleep):
+            deploy.install(root, self.source)
+
+    def test_install_waits_for_the_old_service_to_stop(self):
+        launchd = FakeLaunchd(self.original, stop_seconds=3)
+        self.install(self.root, launchd)
+        self.assertNotEqual(self.agent.read_bytes(), self.original)
+        self.assertEqual(launchd.loaded(deploy.LABEL), self.agent.read_bytes())
+        self.assertEqual(launchd.loaded(f"{deploy.LABEL}.deploy"), self.updater.read_bytes())
+
+    def test_failed_install_waits_for_the_new_service_to_stop_before_restoring(self):
+        launchd = FakeLaunchd(self.original, stop_seconds=3)
+        with self.assertRaisesRegex(RuntimeError, "unhealthy"):
+            self.install(self.root, launchd, side_effect=RuntimeError("unhealthy"))
+        self.assertEqual(launchd.loaded(deploy.LABEL), self.original)
+
+    def test_install_gives_up_on_a_service_that_does_not_stop(self):
+        launchd = FakeLaunchd(self.original, stop_seconds=600)
+        with self.assertRaisesRegex(deploy.CommandFailed, "exit 5"):
+            self.install(self.root, launchd)
+        self.assertEqual(self.agent.read_bytes(), self.original)
+
+    def test_installer_preserves_environment_and_adds_login_interval_agent(self):
+        self.install(self.root)
         service = plistlib.loads(self.agent.read_bytes())
         updater = plistlib.loads(self.updater.read_bytes())
         self.assertEqual(service["WorkingDirectory"], str(self.root / "current"))
@@ -521,10 +583,8 @@ class InstallerTests(unittest.TestCase):
     def install_with_base_python(self, root, python):
         self.agent.write_bytes(self.original)
         self.updater.unlink(missing_ok=True)
-        with patch.object(deploy.sys, "platform", "darwin"), \
-                patch.object(deploy.sys, "_base_executable", str(python)), \
-                patch.object(deploy.Deployer, "run"), patch.object(deploy.Deployer, "healthy"):
-            deploy.install(root, self.source)
+        with patch.object(deploy.sys, "_base_executable", str(python)):
+            self.install(root)
         return Path(json.loads((root / "config.json").read_text())["python"])
 
     def test_updater_still_runs_after_homebrew_removes_the_old_python_version(self):
@@ -577,9 +637,7 @@ class InstallerTests(unittest.TestCase):
         # 문서용 주소만 사용하며 실제 네트워크/launchd에는 접근하지 않는다.
         service["EnvironmentVariables"]["IMAGE_UPLOAD_HOST"] = "192.0.2.15"
         self.agent.write_bytes(plistlib.dumps(service))
-        with patch.object(deploy.sys, "platform", "darwin"), \
-                patch.object(deploy.Deployer, "run"), patch.object(deploy.Deployer, "healthy"):
-            deploy.install(self.root, self.source)
+        self.install(self.root)
         config = json.loads((self.root / "config.json").read_text())
         self.assertEqual(config["health_url"], "http://192.0.2.15:8090/healthz")
         self.assertEqual(config["environment"]["IMAGE_UPLOAD_HOST"], "192.0.2.15")
@@ -601,8 +659,8 @@ class InstallerTests(unittest.TestCase):
     def test_failure_after_service_switch_restores_original_agent(self):
         # 서비스 plist를 바꾸기 시작한 뒤에는 어디서 실패하든(중단 예외 포함) updater 없이 원래 서비스로 되돌린다.
         # 되돌리기는 subprocess.run으로 launchctl을 부르며 bootout의 결과와 상관없이 원래 plist를 다시 띄워야
-        # 한다. 앞 단계가 서비스를 내린 채 실패했으면 launchctl bootout은 3으로 끝나므로 대역의 bootout은 늘
-        # 실패 코드를 돌려준다.
+        # 한다. 앞 단계가 서비스를 내린 채 실패했으면 launchctl bootout은 3, print는 113으로 끝나므로 대역은 둘 다
+        # 늘 실패 코드를 돌려준다.
         write = deploy.atomic_write
 
         def switch_write_fails_after_replace(path, data, mode=0o600):
@@ -629,6 +687,8 @@ class InstallerTests(unittest.TestCase):
                 calls, loaded = [], []
 
                 def launchctl(args, **options):
+                    if args[1] == "print":
+                        return subprocess.CompletedProcess(args, 113)
                     calls.append(args)
                     if args[1] == "bootstrap":
                         # 다시 띄우는 시점에 디스크에 있는 plist가 launchd가 읽는 설정이다.
