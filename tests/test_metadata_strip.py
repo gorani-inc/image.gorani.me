@@ -1,0 +1,219 @@
+from __future__ import annotations
+
+import io
+import shutil
+import struct
+import subprocess
+import tempfile
+import unittest
+import zlib
+from http import HTTPStatus
+from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import Mock, patch
+
+from PIL import Image, ImageCms, PngImagePlugin
+
+from tests.test_safety import make_settings
+from upload_service import image_ops
+from upload_service.errors import InvalidImageError
+from upload_service.metadata_strip import strip_metadata
+from upload_service.server import UploadApplication
+
+SECRET = b"SECRET-LOCATION"
+
+
+def picture(size=(48, 32), mode="RGB") -> Image.Image:
+    image = Image.new(mode, size)
+    image.putdata([
+        ((x * 5) % 256, (y * 7) % 256, (x * y) % 256, 255 - x)[: len(mode)]
+        for y in range(size[1]) for x in range(size[0])
+    ])
+    return image
+
+
+def private_exif(orientation: int = 1) -> Image.Exif:
+    exif = Image.Exif()
+    exif[274] = orientation
+    exif[270] = SECRET.decode()
+    exif[271] = SECRET.decode()
+    exif.get_ifd(34665)[36867] = SECRET.decode()
+    gps = exif.get_ifd(34853)
+    gps[1], gps[2] = "N", (37.0, 33.0, 12.0)
+    gps[29] = SECRET.decode()
+    return exif
+
+
+def encode(image: Image.Image, kind: str, **options) -> bytes:
+    buffer = io.BytesIO()
+    image.save(buffer, format=kind, **options)
+    return buffer.getvalue()
+
+
+def frames(data: bytes) -> list[bytes]:
+    with Image.open(io.BytesIO(data)) as image:
+        result = []
+        for index in range(getattr(image, "n_frames", 1)):
+            image.seek(index)
+            result.append(image.convert("RGBA").tobytes())
+        return result
+
+
+class MetadataStripTests(unittest.TestCase):
+    def assert_clean(self, before: bytes, after: bytes, orientation: int = 1) -> None:
+        self.assertIn(SECRET, before)
+        self.assertNotIn(SECRET, after)
+        self.assertEqual(frames(before), frames(after))
+        with Image.open(io.BytesIO(after)) as image:
+            exif = image.getexif()
+            self.assertEqual(exif.get(274, 1), orientation)
+            self.assertFalse(exif.get_ifd(34853))
+            self.assertFalse(exif.get_ifd(34665))
+
+    def test_jpeg_keeps_pixels_colour_profile_and_orientation(self) -> None:
+        profile = ImageCms.ImageCmsProfile(ImageCms.createProfile("sRGB")).tobytes()
+        for progressive in (False, True):
+            with self.subTest(progressive=progressive):
+                before = encode(
+                    picture(), "JPEG", exif=private_exif(6), icc_profile=profile,
+                    comment=SECRET, xmp=SECRET, progressive=progressive,
+                )
+                after = strip_metadata(before, "image/jpeg", 6)
+                self.assert_clean(before, after, 6)
+                with Image.open(io.BytesIO(after)) as image:
+                    self.assertEqual(image.info["icc_profile"], profile)
+
+    def test_jpeg_drops_data_after_the_end_marker_and_unknown_segments(self) -> None:
+        jpeg = encode(picture(), "JPEG")
+        maker = b"\xff\xeb" + struct.pack(">H", len(SECRET) + 2) + SECRET
+        before = jpeg[:2] + maker + jpeg[2:] + b"ftypmp42" + SECRET
+        self.assert_clean(before, strip_metadata(before, "image/jpeg"))
+
+    def test_jpeg_without_an_end_marker_is_still_accepted(self) -> None:
+        jpeg = encode(picture(), "JPEG")
+        self.assertEqual(strip_metadata(jpeg[:-2], "image/jpeg"), strip_metadata(jpeg, "image/jpeg"))
+
+    def test_png_drops_text_exif_and_trailing_data(self) -> None:
+        text = PngImagePlugin.PngInfo()
+        text.add_text("Location", SECRET.decode())
+        text.add_itxt("XML:com.adobe.xmp", SECRET.decode())
+        private = b"prVt" + SECRET
+        chunk = struct.pack(">I", len(SECRET)) + private + struct.pack(">I", zlib.crc32(private))
+        before = encode(picture(mode="RGBA"), "PNG", exif=private_exif(8), pnginfo=text)
+        before = before[:33] + chunk + before[33:] + SECRET
+        self.assert_clean(before, strip_metadata(before, "image/png", 8), 8)
+
+    def test_webp_drops_exif_and_xmp_but_keeps_orientation_and_animation(self) -> None:
+        still = encode(picture(mode="RGBA"), "WEBP", lossless=True, exif=private_exif(3), xmp=SECRET)
+        self.assert_clean(still, strip_metadata(still, "image/webp", 3), 3)
+        moving = encode(
+            picture(), "WEBP", lossless=True, save_all=True, exif=private_exif(), xmp=SECRET,
+            append_images=[picture().transpose(Image.Transpose.ROTATE_180)],
+        )
+        after = strip_metadata(moving, "image/webp")
+        self.assertEqual(len(frames(after)), 2)
+        self.assert_clean(moving, after)
+
+    def test_gif_drops_comments_but_keeps_animation(self) -> None:
+        before = encode(
+            picture().convert("P"), "GIF", save_all=True, loop=0, duration=70, comment=SECRET,
+            append_images=[picture().transpose(Image.Transpose.ROTATE_180).convert("P")],
+        )
+        after = strip_metadata(before, "image/gif")
+        self.assert_clean(before, after)
+        with Image.open(io.BytesIO(after)) as image:
+            self.assertEqual((image.info["loop"], image.info["duration"]), (0, 70))
+
+    def test_tiff_blanks_private_tags_on_every_page(self) -> None:
+        for compression in (None, "tiff_lzw"):
+            with self.subTest(compression=compression):
+                before = encode(
+                    picture(), "TIFF", exif=private_exif(6), save_all=True, compression=compression,
+                    append_images=[picture((20, 20))],
+                )
+                after = strip_metadata(before, "image/tiff", 6)
+                self.assertEqual(len(after), len(before))
+                self.assert_clean(before, after, 6)
+
+    @unittest.skipUnless(shutil.which("sips"), "sips is macOS only")
+    def test_heic_blanks_exif_and_stays_decodable(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            (root / "a.jpg").write_bytes(encode(picture((640, 480)), "JPEG", exif=private_exif()))
+
+            def convert(kind: str, source: str, target: str) -> bytes:
+                subprocess.run(
+                    ["sips", "-s", "format", kind, str(root / source), "--out", str(root / target)],
+                    check=True, capture_output=True,
+                )
+                return (root / target).read_bytes()
+
+            before = convert("heic", "a.jpg", "a.heic")
+            self.assertIn(SECRET, before)
+            after = strip_metadata(before, "image/heic")
+            self.assertNotIn(SECRET, after)
+            (root / "b.heic").write_bytes(after)
+            self.assertEqual(
+                frames(convert("png", "a.heic", "a.png")), frames(convert("png", "b.heic", "b.png"))
+            )
+
+    def test_truncated_files_are_rejected_without_other_errors(self) -> None:
+        samples = {
+            "image/png": encode(picture(), "PNG"),
+            "image/webp": encode(picture(), "WEBP", exif=private_exif()),
+            "image/gif": encode(picture().convert("P"), "GIF"),
+            "image/tiff": encode(picture(), "TIFF", exif=private_exif()),
+            "image/heic": b"\x00\x00\x00\x10ftypheic\x00\x00\x00\x00",
+        }
+        for content_type, data in samples.items():
+            for size in range(0, len(data) - 1, max(1, len(data) // 200)):
+                with self.subTest(content_type=content_type, size=size):
+                    try:
+                        strip_metadata(data[:size], content_type)
+                    except InvalidImageError:
+                        continue
+                    # TIFF 는 태그 목록이 앞에 있으면 뒤의 그림 데이터가 잘려도 구조는 읽힌다.
+                    self.assertEqual(content_type, "image/tiff")
+
+
+class UploadMetadataTests(unittest.TestCase):
+    def upload(self, content: bytes) -> tuple[int, dict, list[bytes]]:
+        with tempfile.TemporaryDirectory() as directory:
+            settings = make_settings(Path(directory), require_storage_mount=False)
+            app = UploadApplication(settings)
+            app.db = Mock()
+            app.db.insert_asset.return_value = 1
+            boundary = b"test-boundary"
+            body = (
+                b"--" + boundary + b'\r\nContent-Disposition: form-data; name="image"; filename="a.jpg"\r\n'
+                b"Content-Type: image/jpeg\r\n\r\n" + content + b"\r\n--" + boundary + b"--\r\n"
+            )
+            handler = SimpleNamespace(
+                headers={
+                    "Content-Type": "multipart/form-data; boundary=test-boundary",
+                    "Content-Length": str(len(body)),
+                },
+                rfile=io.BytesIO(body),
+            )
+            status, payload = app.handle_upload(SimpleNamespace(handler=handler))
+            files = [path.read_bytes() for path in settings.original_root.rglob("*") if path.is_file()]
+            return status, payload, files
+
+    def test_stored_original_has_no_location(self) -> None:
+        status, payload, files = self.upload(encode(picture(), "JPEG", exif=private_exif(6)))
+        self.assertEqual(status, HTTPStatus.CREATED)
+        self.assertEqual(len(files), 1)
+        self.assertNotIn(SECRET, files[0])
+        self.assertEqual(payload["original"]["bytes"], len(files[0]))
+        self.assertEqual((payload["original"]["width"], payload["original"]["height"]), (32, 48))
+
+    def test_original_is_not_stored_when_metadata_cannot_be_removed(self) -> None:
+        with patch.object(
+            image_ops, "_run_pillow_worker", side_effect=InvalidImageError("broken structure")
+        ):
+            status, _, files = self.upload(encode(picture(), "JPEG", exif=private_exif()))
+        self.assertEqual((status, files), (HTTPStatus.BAD_REQUEST, []))
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -9,6 +9,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from .errors import ImageProcessingTimeoutError, InvalidImageError
+from .metadata_strip import strip_metadata
 
 
 ALLOWED_CONTENT_TYPES = {
@@ -191,6 +192,36 @@ def _run_pillow_worker(
     return completed
 
 
+def strip_image_metadata(
+    path: Path,
+    timeout_seconds: int = 30,
+    max_pixels: int = 40_000_000,
+) -> int:
+    """올린 파일에서 촬영 위치 같은 부가 정보를 빼고 새 바이트 수를 돌려준다."""
+
+    try:
+        content_type = detect_content_type(path, timeout_seconds)
+    except subprocess.CalledProcessError as exc:
+        raise InvalidImageError("Unable to identify uploaded image") from exc
+    if content_type not in ALLOWED_CONTENT_TYPES:
+        raise InvalidImageError(f"Unsupported content type: {content_type}")
+    _run_pillow_worker(
+        ["strip", str(path), content_type, str(max_pixels)],
+        timeout_seconds,
+        "Image metadata removal",
+    )
+    return path.stat().st_size
+
+
+def strip_file_metadata(path: Path, content_type: str, max_pixels: int) -> None:
+    """격리된 작업 프로세스 안에서 파일을 부가 정보가 없는 내용으로 바꾼다."""
+
+    orientation = 1
+    if content_type in ORIENTATION_CONTENT_TYPES:
+        orientation = read_orientation_with_pillow(path, max_pixels)
+    path.write_bytes(strip_metadata(path.read_bytes(), content_type, orientation))
+
+
 def inspect_oriented_dimensions_with_pillow(
     source: Path,
     timeout_seconds: int,
@@ -307,6 +338,16 @@ def read_oriented_dimensions_with_pillow(
 ) -> tuple[int, int]:
     """Pillow가 읽은 EXIF 방향을 반영해 화면 기준 크기를 반환한다."""
 
+    width, height, orientation = _read_header_with_pillow(source, max_pixels)
+    return (height, width) if orientation in {5, 6, 7, 8} else (width, height)
+
+
+def read_orientation_with_pillow(source: Path, max_pixels: int) -> int:
+    return _read_header_with_pillow(source, max_pixels)[2]
+
+
+def _read_header_with_pillow(source: Path, max_pixels: int) -> tuple[int, int, int]:
+
     try:
         from PIL import Image, UnidentifiedImageError
     except ModuleNotFoundError as exc:
@@ -323,9 +364,7 @@ def read_oriented_dimensions_with_pillow(
                         f"Image exceeds max pixel count of {max_pixels}"
                     )
                 orientation = image.getexif().get(274, 1)
-                if orientation in {5, 6, 7, 8}:
-                    return image.height, image.width
-                return image.width, image.height
+                return image.width, image.height, orientation
     except (Image.DecompressionBombError, Image.DecompressionBombWarning) as exc:
         raise InvalidImageError("Image exceeds safe decoder pixel limits") from exc
     except (UnidentifiedImageError, OSError) as exc:
