@@ -135,6 +135,24 @@ class MetadataStripTests(unittest.TestCase):
                 self.assertEqual(len(after), len(before))
                 self.assert_clean(before, after, 6)
 
+    def test_jpeg_keeps_colour_transform_from_a_long_adobe_segment(self) -> None:
+        # 색 변환 값 0 은 YCbCr 이 아니라 RGB 라는 뜻이라, 잃으면 색이 달라진다.
+        adobe = b"Adobe" + struct.pack(">HHHB", 100, 0, 0, 0)
+        plain = encode(picture(), "JPEG")
+        jfif_end = 4 + struct.unpack_from(">H", plain, 4)[0]
+        before = (
+            plain[:2] + b"\xff\xee" + struct.pack(">H", len(adobe + SECRET) + 2) + adobe + SECRET + plain[jfif_end:]
+        )
+        self.assertNotEqual(frames(before), frames(plain))
+        self.assert_clean(before, strip_metadata(before, "image/jpeg"))
+
+    def test_jpeg_with_reserved_markers_is_rejected(self) -> None:
+        plain = encode(picture(), "JPEG")
+        for marker in (0x02, 0xBF, 0xC8, 0xDE, 0xF0, 0xFD):
+            segment = bytes((0xFF, marker)) + struct.pack(">H", len(SECRET) + 2) + SECRET
+            with self.subTest(marker=marker), self.assertRaises(InvalidImageError):
+                strip_metadata(plain[:2] + segment + plain[2:], "image/jpeg")
+
     def test_tiff_drops_unreferenced_data_and_embedded_previews(self) -> None:
         plain = encode(picture(), "TIFF")
         preview = encode(picture(), "JPEG", exif=private_exif())
@@ -207,8 +225,14 @@ class MetadataStripTests(unittest.TestCase):
         self.assertNotIn(SECRET, after)
         self.assertIn(b"PICTURE", after)
         self.assertIn(box(b"irot", b"\x01"), after)
-        with self.assertRaises(InvalidImageError):
-            strip_metadata(before + box(b"moov", SECRET), "image/heic")
+        # 제조사 전용 상자는 비우고, 동영상은 거부한다.
+        vendor = strip_metadata(before + box(b"xvnd", SECRET), "image/heic")
+        self.assertEqual(vendor, after + box(b"free", b"\x00" * len(SECRET)))
+        # 그림이 비운 상자를 가리키면 지운 내용이 되살아나므로 거부한다.
+        outside = heic(len(before) + 8) + box(b"xvnd", SECRET * 4)
+        for broken in (before + box(b"moov", SECRET), outside):
+            with self.assertRaises(InvalidImageError):
+                strip_metadata(broken, "image/heic")
 
     def test_gif_without_a_trailer_is_still_accepted(self) -> None:
         gif = encode(picture().convert("P"), "GIF")
@@ -256,6 +280,7 @@ class UploadMetadataTests(unittest.TestCase):
             files = [path.read_bytes() for path in settings.original_root.rglob("*") if path.is_file()]
             return status, payload, files
 
+    @unittest.skipUnless(shutil.which("sips"), "sips is macOS only")
     def test_stored_original_has_no_location(self) -> None:
         status, payload, files = self.upload(encode(picture(), "JPEG", exif=private_exif(6)))
         self.assertEqual(status, HTTPStatus.CREATED)

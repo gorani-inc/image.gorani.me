@@ -27,6 +27,8 @@ _TIFF_KEEP = frozenset(
      284, 290, 291, 292, 293, 296, 301, 317, 318, 319, 320, 321, 322, 323, 324, 325, 332, 334, 336, 338,
      339, 340, 341, 529, 530, 531, 532, 34675}
 )
+# 그림을 푸는 데 필요한 표식(SOF·DHT·DAC·SOS·DQT·DNL·DRI). 예약·확장 표식은 받지 않는다.
+_JPEG_PICTURE_MARKERS = frozenset({*range(0xC0, 0xD0), 0xDA, 0xDB, 0xDC, 0xDD} - {0xC8})
 # 안에 다시 EXIF 를 담을 수 있는 JPEG 계열 압축은 받지 않는다.
 _TIFF_COMPRESSIONS = frozenset({1, 2, 3, 4, 5, 8, 32773, 32946, 34925, 50000})
 _TIFF_DATA_TAGS = ((273, 279), (324, 325))
@@ -92,12 +94,15 @@ def _strip_jpeg(data: bytes, orientation: int) -> bytes:
                 header.append(b"\xff\xe0" + struct.pack(">H", len(jfif) + 2) + jfif)
         elif marker == 0xE2 and payload.startswith(b"ICC_PROFILE\x00"):
             body.append(segment)
-        elif marker == 0xEE and payload.startswith(b"Adobe") and len(payload) == 12:
-            body.append(segment)
+        elif marker == 0xEE and payload.startswith(b"Adobe") and len(payload) >= 12:
+            # 색 변환 값은 앞 12바이트에 있다. 뒤에 붙은 것은 버린다.
+            body.append(b"\xff\xee" + struct.pack(">H", 14) + payload[:12])
         elif 0xE0 <= marker <= 0xEF or marker == 0xFE:
             continue
-        else:
+        elif marker in _JPEG_PICTURE_MARKERS:
             body.append(segment)
+        else:
+            raise InvalidImageError("Unsupported JPEG marker")
         if marker == 0xDA:
             has_scan = True
             end = _jpeg_scan_end(data, position)
@@ -305,18 +310,24 @@ def _strip_heic(data: bytes, _orientation: int) -> bytes:
     """빈 파일에 그림 항목만 같은 위치로 옮긴다. 회전은 그림 속성(irot)이라 그대로 남는다."""
     output = bytearray(len(data))
     meta: tuple[int, int] | None = None
+    pictures: list[tuple[int, int]] = []
     for kind, start, body, end in _iso_boxes(data, 0, len(data)):
         output[start:body] = data[start:body]
         if kind == b"ftyp":
             output[body:end] = data[body:end]
         elif kind == b"meta" and meta is None:
             meta = (body, end)
-        elif kind not in {b"mdat", b"free", b"skip"}:
-            # 연속 촬영·동영상(moov)과 제조사 전용 상자는 안을 확인할 수 없다.
+        elif kind == b"mdat":
+            pictures.append((body, end))
+        elif kind in {b"meta", b"moov", b"moof"}:
+            # 연속 촬영·동영상은 비우면 재생되지 않으므로 받지 않는다.
             raise InvalidImageError("Unsupported HEIC structure")
+        else:
+            # 제조사 전용 상자는 같은 크기의 빈 상자로 바꾼다.
+            output[start + 4:start + 8] = b"free"
     if meta is None:
         raise InvalidImageError("Missing HEIC metadata box")
-    _copy_heic_meta(data, output, *meta)
+    _copy_heic_meta(data, output, *meta, pictures)
     return bytes(output)
 
 
@@ -334,7 +345,9 @@ def _copy_heic_boxes(data: bytes, output: bytearray, start: int, limit: int, kee
     return boxes
 
 
-def _copy_heic_meta(data: bytes, output: bytearray, start: int, limit: int) -> None:
+def _copy_heic_meta(
+    data: bytes, output: bytearray, start: int, limit: int, pictures: list[tuple[int, int]]
+) -> None:
     output[start:start + 4] = data[start:start + 4]
     boxes = _copy_heic_boxes(data, output, start + 4, limit, _HEIC_KEEP_META)
     if not {b"iinf", b"iloc", b"iprp"} <= boxes.keys():
@@ -351,6 +364,7 @@ def _copy_heic_meta(data: bytes, output: bytearray, start: int, limit: int) -> N
     if b"idat" in boxes:
         body, end = boxes[b"idat"]
         output[body:end] = bytes(end - body)
+        pictures = [*pictures, (body, end)]
 
     body, end = boxes[b"iinf"]
     visible: set[int] = set()
@@ -366,6 +380,9 @@ def _copy_heic_meta(data: bytes, output: bytearray, start: int, limit: int) -> N
         output[named:entry_end] = bytes(max(entry_end - named, 0))
     for item_id, first, last in _heic_extents(data, boxes):
         if item_id in visible:
+            # 비운 상자나 표 안을 가리키면 지운 내용이 다시 복사된다.
+            if not any(area <= first and last <= area_end for area, area_end in pictures):
+                raise InvalidImageError("HEIC picture is outside the image data")
             output[first:last] = data[first:last]
 
 
