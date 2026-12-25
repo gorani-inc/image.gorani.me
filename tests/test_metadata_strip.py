@@ -5,6 +5,7 @@ import shutil
 import struct
 import subprocess
 import tempfile
+import tracemalloc
 import unittest
 import zlib
 from http import HTTPStatus
@@ -246,6 +247,28 @@ class MetadataStripTests(unittest.TestCase):
         }.items():
             with self.subTest(name), self.assertRaises(InvalidImageError):
                 strip_metadata(data, "image/tiff")
+
+    def test_tiff_with_inflated_tag_counts_uses_little_memory(self) -> None:
+        plain = encode(picture(), "TIFF") + bytes(4_000_000)
+        offset = struct.unpack_from("<I", plain, 4)[0]
+        count = struct.unpack_from("<H", plain, offset)[0]
+        entries = plain[offset + 2:offset + 2 + count * 12]
+
+        def tiff(*tags: int) -> bytes:
+            added = b"".join(struct.pack("<HHII", tag, 3, 1_900_000, 8) for tag in tags)
+            data = bytearray(plain)
+            struct.pack_into("<I", data, 4, len(data))
+            return bytes(data) + struct.pack("<H", count + len(tags)) + entries + added + b"\x00" * 4
+
+        tracemalloc.start()
+        try:
+            strip_metadata(tiff(301, 318, 319, 320, 532), "image/tiff")
+            peak = tracemalloc.get_traced_memory()[1]
+        finally:
+            tracemalloc.stop()
+        self.assertLess(peak, 40_000_000)
+        with self.assertRaises(InvalidImageError):
+            strip_metadata(tiff(324, 325), "image/tiff")
 
     def test_tiff_with_embedded_jpeg_streams_is_rejected(self) -> None:
         with self.assertRaises(InvalidImageError):

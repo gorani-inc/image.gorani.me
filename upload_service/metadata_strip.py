@@ -35,6 +35,8 @@ _TIFF_COMPRESSIONS = frozenset({1, 2, 3, 4, 5, 8, 32773, 32946, 34925, 50000})
 _TIFF_DATA_TAGS = ((273, 279), (324, 325))
 # 압축 방식과 그림 위치를 잘못 읽으면 검사를 지나치거나 그림이 빠진다.
 _TIFF_CHECKED_TAGS = frozenset({254, 255, 259, 273, 279, 324, 325})
+# 한 줄마다 나눠 저장한 큰 그림도 넘지 않는 조각 수. 개수를 부풀린 파일이 메모리를 쓰지 못하게 한다.
+_TIFF_MAX_PIECES = 200_000
 # 화면에 보이는 그림과 그 구성·보조 그림(투명도·깊이·밝기). 나머지 항목은 비운다.
 _HEIC_KEEP_ITEMS = frozenset({b"hvc1", b"grid", b"iden", b"iovl", b"tmap"})
 _HEIC_KEEP_META = frozenset({b"hdlr", b"pitm", b"iinf", b"iloc", b"iref", b"iprp", b"idat", b"dinf", b"grpl"})
@@ -294,9 +296,9 @@ def _strip_tiff(data: bytes, _orientation: int) -> bytes:
                 if value + size > len(data):
                     raise InvalidImageError("Invalid TIFF tag value")
                 keep(value, size)
-            if tag in _TIFF_CHECKED_TAGS and (kind not in {3, 4} or tag in numbers):
-                raise InvalidImageError("Invalid TIFF image tag")
-            if kind in {3, 4}:
+            if tag in _TIFF_CHECKED_TAGS:
+                if kind not in {3, 4} or tag in numbers or amount > _TIFF_MAX_PIECES:
+                    raise InvalidImageError("Invalid TIFF image tag")
                 numbers[tag] = struct.unpack_from(f"{order}{amount}{'H' if kind == 3 else 'I'}", data, value)
             entries.append(data[start:start + 12])
         if has_child_pictures and (numbers.get(254, (0,))[0] & 1 or numbers.get(255) == (2,)):
