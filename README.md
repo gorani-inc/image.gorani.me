@@ -310,7 +310,7 @@ Listening on http://127.0.0.1:8080
 python3 -m unittest discover -s tests -v
 ```
 
-`tests/test_db_search_path.py`는 `initdb`·`pg_ctl`·`psql`이 있으면 `/tmp` 아래에 임시 PostgreSQL 클러스터를 띄워 실제 SQL을 실행합니다. TCP를 열지 않고 전용 소켓 디렉터리와 포트로만 접속하며, 세 실행 파일이 없으면 건너뜁니다.
+`tests/test_db_search_path.py`는 `initdb`·`pg_ctl`·`psql`이 있으면 `/tmp` 아래에 임시 PostgreSQL 클러스터를 띄워 실제 SQL을 실행합니다. TCP를 열지 않고 전용 소켓 디렉터리와 포트로만 접속하며, 세 실행 파일이 없으면 건너뜁니다. CI에서는 PostgreSQL이 들어 있는 Ubuntu 작업(`db`)이 이 시험을 실행합니다.
 
 ### 기본 포트 변경
 

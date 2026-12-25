@@ -72,7 +72,8 @@ git rm -r -q --cached .venv
 main을 받은 뒤에는 운영 checkout을 `.venv`가 커밋돼 있던 과거 커밋이나 브랜치로 전환하지 마세요. Git이 경고 없이
 `.venv`를 커밋된 파일로 바꾸고 main으로 돌아올 때 지우므로 가상환경이 깨집니다. 과거 코드는
 `git worktree add`로 만든 별도 폴더에서 확인하세요. checkout 자체를 되돌려야 하면 서비스를 멈추고 `.venv`를
-다른 곳으로 옮긴 뒤 전환하고, 새로 생긴 `.venv`를 지운 다음 옮겨 둔 것을 되돌려 놓으세요.
+다른 곳으로 옮긴 뒤 전환하고, 새로 생긴 `.venv`를 지운 다음 옮겨 둔 것을 되돌려 놓으세요. 다시 main으로
+돌아올 때는 전환하기 전에 위 두 명령을 한 번 더 실행합니다.
 
 ## 2. runner 연결
 
@@ -174,9 +175,10 @@ test ! -e "$HOME/Library/Application Support/gorani-image-upload/deploy/pending.
 .venv/bin/python "$HOME/Library/Application Support/gorani-image-upload/deploy/manager.py" retry
 ```
 
-전체 시험 모음은 GitHub-hosted CI에서 실행하며, DB 통합 시험은 `initdb`·`pg_ctl`·`psql`이
-모두 있을 때만 수행하고 없으면 건너뜁니다. 운영 Mac에서 임시 DB daemon을 만들지 않도록
-배포 준비는 독립 가상환경 설치, `pip check`, 구문 검사와 실제 readiness만 수행합니다.
+전체 시험 모음은 GitHub-hosted CI에서 실행합니다. DB 통합 시험은 PostgreSQL이 들어 있는 Ubuntu 작업(`db`)이
+맡고, 다른 곳에서는 `initdb`·`pg_ctl`·`psql`이 모두 있을 때만 수행하며 없으면 건너뜁니다.
+운영 Mac에서 임시 DB daemon을 만들지 않도록 배포 준비는 독립 가상환경 설치, `pip check`, 구문 검사와
+실제 readiness만 수행합니다.
 
 성공한 과거 release와 로그는 자동 삭제하지 않습니다. 디스크 여유가 2 GiB 미만이면 새 준비를
 중단합니다. 정리할 때는 `current` 대상과 `pending.json`의 복구 대상을 보존하세요. 운영 이미지
