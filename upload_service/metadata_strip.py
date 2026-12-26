@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import struct
 import zlib
+from bisect import bisect_right
 
 from .errors import InvalidImageError
 
@@ -117,7 +118,8 @@ def _strip_jpeg(data: bytes, orientation: int) -> bytes:
     if orientation != 1:
         payload = b"Exif\x00\x00" + _orientation_tiff(orientation)
         exif = b"\xff\xe1" + struct.pack(">H", len(payload) + 2) + payload
-    header: list[bytes] = []
+    # 머리말은 하나씩만 쓰인다. 되풀이되면 JFIF 는 처음 것, Adobe 는 디코더처럼 마지막 것만 남긴다.
+    header = adobe = b""
     body: list[bytes] = []
     profile: list[bytes] = []
     position = 2
@@ -145,14 +147,14 @@ def _strip_jpeg(data: bytes, orientation: int) -> bytes:
         position = end
         if marker == 0xE0:
             # JFIF 머리말은 앞 14바이트만 필요하다. 뒤에는 미리보기 사진이 들어갈 수 있다.
-            if payload.startswith(b"JFIF\x00") and len(payload) >= 14:
+            if not header and payload.startswith(b"JFIF\x00") and len(payload) >= 14:
                 jfif = payload[:12] + b"\x00\x00"
-                header.append(b"\xff\xe0" + struct.pack(">H", len(jfif) + 2) + jfif)
+                header = b"\xff\xe0" + struct.pack(">H", len(jfif) + 2) + jfif
         elif marker == 0xE2 and payload.startswith(b"ICC_PROFILE\x00"):
             profile.append(payload[12:])
         elif marker == 0xEE and payload.startswith(b"Adobe") and len(payload) >= 12:
             # 색 변환 값은 앞 12바이트에 있다. 뒤에 붙은 것은 버린다.
-            body.append(b"\xff\xee" + struct.pack(">H", 14) + payload[:12])
+            adobe = b"\xff\xee" + struct.pack(">H", 14) + payload[:12]
         elif 0xE0 <= marker <= 0xEF or marker == 0xFE:
             continue
         elif marker in _JPEG_PICTURE_MARKERS:
@@ -166,7 +168,7 @@ def _strip_jpeg(data: bytes, orientation: int) -> bytes:
             end = _jpeg_scan_end(data, position)
             body.append(data[position:end])
             position = end
-    return b"".join((b"\xff\xd8", *header, exif, _jpeg_colour_profile(profile), *body, b"\xff\xd9"))
+    return b"".join((b"\xff\xd8", header, exif, adobe, _jpeg_colour_profile(profile), *body, b"\xff\xd9"))
 
 
 def _jpeg_table_end(marker: int, payload: bytes) -> int:
@@ -619,6 +621,8 @@ def _strip_heic(data: bytes, _orientation: int) -> bytes:
             meta = (body, end)
         elif kind == b"mdat":
             pictures.append((body, end))
+            if len(pictures) > _MAX_PIECES:
+                raise InvalidImageError("Too many HEIC data boxes")
         elif kind in {b"meta", b"moov", b"moof"}:
             # 연속 촬영·동영상은 비우면 재생되지 않으므로 받지 않는다.
             raise InvalidImageError("Unsupported HEIC structure")
@@ -719,7 +723,7 @@ def _copy_heic_meta(
     if b"idat" in boxes:
         body, end = boxes[b"idat"]
         output[body:end] = bytes(end - body)
-        pictures = [*pictures, (body, end)]
+        pictures = sorted([*pictures, (body, end)])
 
     body, end = boxes[b"iinf"]
     visible: set[int] = set()
@@ -733,6 +737,8 @@ def _copy_heic_meta(
         named = entry + (14 if wide else 12)
         if data[named - 4:named] in _HEIC_KEEP_ITEMS:
             visible.add(item_id)
+            if len(visible) > _MAX_PIECES:
+                raise InvalidImageError("Too many HEIC items")
             if data[named - 4:named] == b"hvc1":
                 coded.add(item_id)
             elif data[named - 4:named] == b"iden":
@@ -748,7 +754,9 @@ def _copy_heic_meta(
             raise InvalidImageError("Too many HEIC item ranges")
         if item_id in visible:
             # 비운 상자나 표 안을 가리키면 지운 내용이 다시 복사된다.
-            if not any(area <= first and last <= area_end for area, area_end in pictures):
+            # 상자는 서로 겹치지 않으므로 바로 앞에서 시작하는 상자 하나만 보면 된다.
+            index = bisect_right(pictures, (first, len(data))) - 1
+            if index < 0 or last > pictures[index][1]:
                 raise InvalidImageError("HEIC picture is outside the image data")
             output[first:last] = data[first:last]
             ready.add(item_id)
@@ -801,6 +809,7 @@ def _heic_source_items(data: bytes, body: int, limit: int, visible: set[int]) ->
     """남길 그림마다 재료로 쓰는(dimg) 항목 번호."""
     number, size = (">H", 2) if data[body] == 0 else (">I", 4)
     items: dict[int, set[int]] = {}
+    total = 0
     for kind, _, start, end in _iso_boxes(data, body + 4, limit):
         if kind != b"dimg":
             continue
@@ -811,9 +820,13 @@ def _heic_source_items(data: bytes, body: int, limit: int, visible: set[int]) ->
         last = first + struct.unpack_from(">H", data, start + size)[0] * size
         if last > end:
             raise InvalidImageError("Invalid HEIC item reference")
-        items.setdefault(item_id, set()).update(
-            value for value, in struct.iter_unpack(number, data[first:last])
-        )
+        total += (last - first) // size
+        if total > _MAX_PIECES:
+            raise InvalidImageError("Too many HEIC item references")
+        sources = {value for value, in struct.iter_unpack(number, data[first:last])}
+        if not sources <= visible:
+            raise InvalidImageError("Missing HEIC picture data")
+        items.setdefault(item_id, set()).update(sources)
     return items
 
 

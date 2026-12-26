@@ -236,6 +236,15 @@ class MetadataStripTests(unittest.TestCase):
             with self.subTest(marker=marker), self.assertRaisesRegex(InvalidImageError, "JPEG segment size"):
                 strip_metadata(changed, "image/jpeg")
 
+        # 되풀이된 머리말은 하나만 남긴다.
+        jfif = jpeg[2:4 + struct.unpack_from(">H", jpeg, 4)[0]]
+        adobe = b"\xff\xee\x00\x0eAdobe" + b"\x00" * 7
+        extra = jfif[:9] + SECRET[:7] + b"\x00\x00"
+        self.assertEqual(jfif[4:9], b"JFIF\x00")
+        cleaned = strip_metadata(jpeg[:2] + jfif + extra * 3 + (adobe[:9] + SECRET[:7]) * 3 + jpeg[2:], "image/jpeg")
+        self.assertNotIn(SECRET[:7] + b"\x00\x00", cleaned)
+        self.assertEqual((cleaned.count(b"JFIF\x00"), cleaned.count(b"Adobe")), (1, 1))
+
         # 산술 부호화 JPEG 는 받지 않는다.
         table = jpeg.index(b"\xff\xdb")
         frame = jpeg.index(b"\xff\xc0")
@@ -298,14 +307,34 @@ class MetadataStripTests(unittest.TestCase):
         webp = webp[:12] + (b"ANMF\x10\x00\x00\x00" + b"\x00" * 16) * amount + webp[12:]
         colours = 13 + (3 << ((gif[10] & 7) + 1))
         links = box(b"iref", b"\x00" * 4 + box(b"cdsc", struct.pack(">HHH", 2, 1, 1)) * amount)
+        numbers = struct.pack(">600000I", *range(100_000, 700_000))
+        # 한 상자에 담을 수 있는 번호는 65,535개라 여러 상자로 나눈다.
+        sources = box(b"iref", b"\x01" + b"\x00" * 3 + b"".join(
+            box(b"dimg", struct.pack(">IH", 1, 60_000) + numbers[at:at + 240_000]) for at in range(0, len(numbers), 240_000)
+        ))
+        repeated = box(b"iref", b"\x01" + b"\x00" * 3 + box(
+            b"dimg", struct.pack(">IH", 1, 60_000) + struct.pack(">I", 1) * 60_000) * 10)
+        items = heic(0)
+        entry = box(b"infe", b"\x03\x00\x00\x00" + struct.pack(">IH4s", 9, 0, b"hvc1"))
+        many_items = b"".join(entry[:12] + struct.pack(">I", number) + entry[16:] for number in range(10, amount + 10))
+        for outer in (b"meta", b"iinf"):
+            at = items.index(outer) - 4
+            items = items[:at] + struct.pack(">I", struct.unpack_from(">I", items, at)[0] + len(many_items)) + items[at + 4:]
+        at = items.index(b"iinf") + 10
+        items = items[:at] + many_items + items[at:]
         empty = struct.pack(">I", 0) + b"IDAT" + struct.pack(">I", zlib.crc32(b"IDAT"))
         for name, content_type, data, accepted in (
             ("jpeg", "image/jpeg", jpeg[:2] + b"\xff\xdd\x00\x04\x00\x00" * amount + jpeg[2:], False),
+            ("jpeg header", "image/jpeg", jpeg[:2] + b"\xff\xe0\x00\x10JFIF\x00" + b"\x01" * 7 + b"\x00\x00" + (
+                b"\xff\xe0\x00\x10JFIF\x00" + b"\x02" * 9) * amount + jpeg[2:], True),
+            ("heic data", "image/heic", heic(heic(0).index(b"PICTURE")) + box(b"mdat", b"") * amount, False),
             ("png", "image/png", png[:33] + empty * amount + png[33:], False),
             ("webp", "image/webp", webp[:4] + struct.pack("<I", len(webp) - 8) + webp[8:], False),
             ("gif", "image/gif", gif[:colours] + b"\x21\xf9\x04\x00\x00\x00\x00\x00" * amount + gif[colours:], False),
             ("gif profile", "image/gif",
              gif[:colours] + b"\x21\xff\x0bICCRGBG1012" + b"\x02AB" * amount + b"\x00" + gif[colours:], True),
+            ("heic repeated sources", "image/heic", heic(heic(0, repeated).index(b"PICTURE"), repeated), False),
+            ("heic items", "image/heic", items, False),
             ("heic", "image/heic", heic(heic(0, links).index(b"PICTURE"), links), True),
         ):
             tracemalloc.start()
@@ -320,6 +349,15 @@ class MetadataStripTests(unittest.TestCase):
                 tracemalloc.stop()
             with self.subTest(name):
                 self.assertLess(peak, len(data) * 4 + 20_000_000)
+
+        tracemalloc.start()
+        try:
+            with self.assertRaisesRegex(InvalidImageError, "Missing HEIC picture data"):
+                strip_metadata(heic(heic(0, sources).index(b"PICTURE"), sources), "image/heic")
+            peak = tracemalloc.get_traced_memory()[1]
+        finally:
+            tracemalloc.stop()
+        self.assertLess(peak, len(sources) * 4 + 20_000_000)
 
     def test_webp_drops_exif_and_xmp_but_keeps_orientation_and_animation(self) -> None:
         still = encode(picture(mode="RGBA"), "WEBP", lossless=True, exif=private_exif(3), xmp=SECRET)
@@ -763,6 +801,15 @@ class MetadataStripTests(unittest.TestCase):
         # 처리기의 예약 칸에 적힌 내용도 지운다.
         reserved = heic(heic(0).index(b"PICTURE")).replace(b"pict" + b"\x00" * 12, b"pict" + SECRET[:12])
         self.assertNotIn(SECRET[:12], strip_metadata(reserved, "image/heic"))
+        # 그림 상자와 구간이 모두 많아도 상자를 구간마다 다시 훑지 않는다.
+        amount = 20_000
+        empty = box(b"mdat", b"") * amount
+        options = {"copies": amount, "derived": (b"hvc1",)}
+        many = heic(heic(0, **options).index(b"PICTURE") + len(empty), **options)
+        at = many.index(b"PICTURE") - 8
+        began = time.process_time()
+        self.assertIn(b"PICTURE", strip_metadata(many[:at] + empty + many[at:], "image/heic"))
+        self.assertLess(time.process_time() - began, 5)
         single = box(b"idat", SECRET)
         self.assertNotIn(SECRET, strip_metadata(heic(heic(0, single).index(b"PICTURE"), single), "image/heic"))
         # 그림이 비운 상자를 가리키면 지운 내용이 되살아나므로 거부한다.
