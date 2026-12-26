@@ -657,6 +657,34 @@ class MetadataStripTests(unittest.TestCase):
                 self.assertIn(points, cleaned)
                 self.assertEqual(frames(cleaned), frames(plain))
 
+    def test_tiff_directory_used_as_picture_and_as_information_is_rejected(self) -> None:
+        plain = encode(picture(), "TIFF")
+        offset = struct.unpack_from("<I", plain, 4)[0]
+        count = struct.unpack_from("<H", plain, offset)[0]
+        entries = plain[offset + 2:offset + 2 + count * 12]
+
+        def tiff(picture_next: bool, information_next: bool) -> bytes:
+            """330번 태그의 A 와 EXIF 태그의 B 가, 다음 위치로 본 그림보다 큰 C 에 이어진다."""
+            first = len(plain)
+            second, large = first + 18, first + 36
+            body = plain[:4] + struct.pack("<I", first + 66) + plain[8:]
+            for linked in (picture_next, information_next):
+                body += struct.pack("<HHHII", 1, 256, 4, 1, 1) + struct.pack("<I", large if linked else 0)
+            body += struct.pack("<HHHIIHHII", 2, 256, 4, 1, 999, 257, 4, 1, 999) + b"\x00" * 4
+            tags = struct.pack("<HHII", 330, 4, 1, first) + struct.pack("<HHII", 34665, 4, 1, second)
+            return body + struct.pack("<H", count + 2) + entries + tags + b"\x00" * 4
+
+        self.assertEqual(frames(strip_metadata(tiff(False, True), "image/tiff")), frames(plain))
+        with self.assertRaisesRegex(InvalidImageError, "child directory"):
+            strip_metadata(tiff(True, False), "image/tiff")
+        with self.assertRaisesRegex(InvalidImageError, "two ways"):
+            strip_metadata(tiff(True, True), "image/tiff")
+        # 가리키는 태그의 순서를 바꿔도 같다.
+        data = tiff(True, True)
+        swapped = data[:-28] + data[-16:-4] + data[-28:-16] + data[-4:]
+        with self.assertRaisesRegex(InvalidImageError, "two ways"):
+            strip_metadata(swapped, "image/tiff")
+
     def test_tiff_with_unreadable_image_tags_is_rejected(self) -> None:
         plain = encode(picture(), "TIFF")
         offset = struct.unpack_from("<I", plain, 4)[0]

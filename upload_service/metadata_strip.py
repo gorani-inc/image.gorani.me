@@ -520,6 +520,9 @@ def _tiff_private_ranges(
     listed = 0
 
     def visit(parent: int, children: set[int], is_picture: bool) -> None:
+        if any((child in pictures) != is_picture for child in (children & seen) - pages):
+            # 그림인지가 훑는 순서에 따라 달라져 크기를 비교하지 못한다.
+            raise InvalidImageError("TIFF directory is used in two ways")
         if is_picture:
             child_pictures.setdefault(parent, set()).update(children)
         children = children - seen
