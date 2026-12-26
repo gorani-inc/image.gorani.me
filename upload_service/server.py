@@ -20,6 +20,7 @@ from . import __version__
 from .config import Settings, load_settings
 from .db import Database
 from .errors import ServiceTimeoutError, UploadTooLargeError
+from .image_ops import strip_image_metadata
 from .storage import (
     StoredAsset,
     build_asset_record,
@@ -268,6 +269,12 @@ class UploadApplication:
                 file_item.file_object,
                 original_filename,
                 self.settings.max_upload_bytes,
+            )
+            # 해시와 주소는 부가 정보를 뺀 내용으로 정한다. 실패하면 원본을 저장하지 않는다.
+            byte_size = strip_image_metadata(
+                temp_path,
+                self.settings.command_timeout_seconds,
+                self.settings.max_image_pixels,
             )
             stored, asset_id = self._persist_staged_upload(original_filename, temp_path, byte_size)
         except UploadTooLargeError as exc:

@@ -10,6 +10,7 @@ from .errors import InvalidImageError
 from .image_ops import (
     read_oriented_dimensions_with_pillow,
     render_thumbnail_with_pillow,
+    strip_file_metadata,
 )
 
 
@@ -30,6 +31,10 @@ def main() -> int:
     render_parser.add_argument("width", type=int)
     render_parser.add_argument("output_format")
     render_parser.add_argument("max_pixels", type=int)
+    strip_parser = operations.add_parser("strip", add_help=False)
+    strip_parser.add_argument("source", type=Path)
+    strip_parser.add_argument("content_type")
+    strip_parser.add_argument("max_pixels", type=int)
     args = parser.parse_args()
 
     try:
@@ -39,6 +44,8 @@ def main() -> int:
                 args.max_pixels,
             )
             print(json.dumps({"width": width, "height": height}))
+        elif args.operation == "strip":
+            strip_file_metadata(args.source, args.content_type, args.max_pixels)
         else:
             render_thumbnail_with_pillow(
                 args.source,
@@ -52,7 +59,7 @@ def main() -> int:
         print(str(exc), file=sys.stderr)
         return 2
     except Exception:
-        LOGGER.exception("Pillow thumbnail worker failed")
+        LOGGER.exception("Pillow worker failed: %s", args.operation)
         return 1
     return 0
 

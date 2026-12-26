@@ -206,6 +206,15 @@ class StorageSafetyTests(unittest.TestCase):
 
 
 class UploadSafetyTests(unittest.TestCase):
+    def setUp(self) -> None:
+        # 이 시험들은 이미지가 아닌 바이트를 올린다. 부가 정보 제거는 test_metadata_strip.py 가 본다.
+        stripper = patch(
+            "upload_service.server.strip_image_metadata",
+            side_effect=lambda path, *_: path.stat().st_size,
+        )
+        stripper.start()
+        self.addCleanup(stripper.stop)
+
     def test_request_size_is_rejected_before_multipart_body_is_read(self) -> None:
         with tempfile.TemporaryDirectory() as temporary_directory:
             settings = make_settings(Path(temporary_directory), require_storage_mount=False)
