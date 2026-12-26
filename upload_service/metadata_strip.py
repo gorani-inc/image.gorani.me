@@ -285,14 +285,16 @@ def _strip_png(data: bytes, orientation: int) -> bytes:
     colours = 0
     seen: set[bytes] = set()
     output = [_PNG_SIGNATURE]
+    count = 0
     position = 8
     while True:
+        count += 1
         length = struct.unpack_from(">I", data, position)[0]
         end = position + 12 + length
         kind = data[position + 4:position + 8]
         if end > len(data):
             raise InvalidImageError("Truncated PNG chunk")
-        if len(output) > _MAX_PIECES:
+        if count > _MAX_PIECES:
             raise InvalidImageError("Too many PNG chunks")
         if length != _PNG_SIZES.get(kind, length):
             raise InvalidImageError("Invalid PNG chunk size")
@@ -301,10 +303,11 @@ def _strip_png(data: bytes, orientation: int) -> bytes:
             raise InvalidImageError("Invalid PNG chunk size")
         if kind == b"PLTE":
             colours = length // 3
-        if kind in seen and kind not in {b"IDAT", b"fcTL", b"fdAT"} and (kind in _PNG_KEEP or kind == b"iCCP"):
-            # 디코더는 하나만 쓰므로 나머지에 다른 내용을 넣을 수 있다.
-            raise InvalidImageError("Repeated PNG chunk")
-        seen.add(kind)
+        if kind not in {b"IDAT", b"fcTL", b"fdAT"} and (kind in _PNG_KEEP or kind == b"iCCP"):
+            if kind in seen:
+                # 디코더는 하나만 쓰므로 나머지에 다른 내용을 넣을 수 있다.
+                raise InvalidImageError("Repeated PNG chunk")
+            seen.add(kind)
         if kind in _PNG_KEEP:
             output.append(data[position:end])
         elif kind == b"iCCP":
@@ -467,12 +470,18 @@ def _tiff_private_ranges(data: bytes, order: str, offsets: list[int]) -> list[tu
     dimensions: dict[int, dict[int, int]] = {}
     child_pictures: dict[int, set[int]] = {}
     waiting, seen = list(offsets), set(offsets)
+    # 겹쳐 놓은 디렉터리를 거듭 훑지 않는다. 깨진 하위 디렉터리의 개수는 믿을 수 없어 조금 넉넉히 둔다.
+    remaining = len(data) + _MAX_PIECES * 12
+    listed = 0
     while waiting:
         offset = waiting.pop()
         if offset + 2 > len(data):
             continue
         end = min(offset + 2 + struct.unpack_from(order + "H", data, offset)[0] * 12, len(data))
         ranges.append((offset, end))
+        remaining -= end - offset
+        if remaining < 0:
+            raise InvalidImageError("Overlapping TIFF directories")
         for start in range(offset + 2, end - 11, 12):
             tag, kind, amount = struct.unpack_from(order + "HHI", data, start)
             size = _TIFF_TYPE_SIZES.get(kind, 0) * amount
@@ -485,7 +494,8 @@ def _tiff_private_ranges(data: bytes, order: str, offsets: list[int]) -> list[tu
                 if len(ranges) > _MAX_PIECES:
                     raise InvalidImageError("Too many TIFF tags")
             if tag in _TIFF_CHILD_DIRECTORIES and kind in {4, 13} and value + size <= len(data):
-                if amount > _TIFF_MAX_CHILD_DIRECTORIES:
+                listed += amount
+                if amount > _TIFF_MAX_CHILD_DIRECTORIES or listed > _MAX_PIECES:
                     raise InvalidImageError("Too many TIFF directories")
                 children = set(struct.unpack_from(f"{order}{amount}I", data, value))
                 if tag == 330 and offset in pictures:
@@ -554,6 +564,7 @@ def _strip_tiff(data: bytes, _orientation: int) -> bytes:
             raise InvalidImageError("Too many TIFF image pieces")
 
     seen: set[int] = set()
+    directory_bytes = 0
     offset = struct.unpack_from(order + "I", data, 4)[0]
     while offset:
         if offset in seen:
@@ -561,6 +572,9 @@ def _strip_tiff(data: bytes, _orientation: int) -> bytes:
         seen.add(offset)
         count = struct.unpack_from(order + "H", data, offset)[0]
         end = offset + 2 + count * 12
+        directory_bytes += end + 4 - offset
+        if directory_bytes > len(data):
+            raise InvalidImageError("Overlapping TIFF directories")
         following = struct.unpack_from(order + "I", data, end)[0]
         entries: list[bytes] = []
         numbers: dict[int, tuple[int, ...]] = {}
@@ -583,7 +597,8 @@ def _strip_tiff(data: bytes, _orientation: int) -> bytes:
             if size > 4:
                 keep(value, size)
             if tag in _TIFF_CHECKED_TAGS:
-                if kind not in {3, 4} or tag in numbers or amount > _MAX_PIECES:
+                # 254·255·259 는 값이 하나뿐인 태그다.
+                if kind not in {3, 4} or tag in numbers or amount > (1 if tag < 273 else _MAX_PIECES):
                     raise InvalidImageError("Invalid TIFF image tag")
                 numbers[tag] = struct.unpack_from(f"{order}{amount}{'H' if kind == 3 else 'I'}", data, value)
             entries.append(data[start:start + 12])
@@ -699,10 +714,13 @@ def _copy_heic_meta(
     data: bytes, output: bytearray, start: int, limit: int, pictures: list[tuple[int, int]]
 ) -> None:
     output[start:start + 4] = data[start:start + 4]
-    kinds = [kind for kind, *_ in _iso_boxes(data, start + 4, limit) if kind in _HEIC_KEEP_META]
-    if len(kinds) != len(set(kinds)):
-        # 아래에서 비우는 이름과 데이터는 종류마다 하나만 다룬다.
-        raise InvalidImageError("Repeated HEIC metadata box")
+    seen: set[bytes] = set()
+    for kind, *_ in _iso_boxes(data, start + 4, limit):
+        if kind in seen:
+            # 아래에서 비우는 이름과 데이터는 종류마다 하나만 다룬다.
+            raise InvalidImageError("Repeated HEIC metadata box")
+        if kind in _HEIC_KEEP_META:
+            seen.add(kind)
     boxes = _copy_heic_boxes(data, output, start + 4, limit, _HEIC_KEEP_META)
     if not {b"pitm", b"iinf", b"iloc", b"iprp"} <= boxes.keys():
         raise InvalidImageError("Missing HEIC item tables")

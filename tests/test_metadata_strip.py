@@ -323,7 +323,25 @@ class MetadataStripTests(unittest.TestCase):
         at = items.index(b"iinf") + 10
         items = items[:at] + many_items + items[at:]
         empty = struct.pack(">I", 0) + b"IDAT" + struct.pack(">I", zlib.crc32(b"IDAT"))
+        # 이름이 모두 다른, 버리는 보조 청크.
+        named = b"".join(
+            struct.pack(">I", 0) + kind + struct.pack(">I", zlib.crc32(kind))
+            for kind in (b"z" + number.to_bytes(3, "big") for number in range(amount))
+        )
+        # 페이지마다 같은 하위 디렉터리 100개를 가리키는 TIFF.
+        plain = encode(picture((8, 8)), "TIFF")
+        offset = struct.unpack_from("<I", plain, 4)[0]
+        count = struct.unpack_from("<H", plain, offset)[0]
+        page = plain[offset + 2:offset + 2 + count * 12] + struct.pack("<HHII", 330, 4, 100, len(plain))
+        shared = plain + struct.pack("<100I", *range(1_000, 1_100))
+        shared = bytearray(shared[:4] + struct.pack("<I", len(shared)) + shared[8:])
+        for _ in range(30_000):
+            shared += struct.pack("<H", count + 1) + page + struct.pack("<I", len(shared) + len(page) + 6)
+        shared[-4:] = b"\x00" * 4
+        boxes = box(b"idat", b"") * amount
         for name, content_type, data, accepted in (
+            ("png names", "image/png", png[:33] + named + png[33:], False),
+            ("tiff children", "image/tiff", bytes(shared), False),
             ("jpeg", "image/jpeg", jpeg[:2] + b"\xff\xdd\x00\x04\x00\x00" * amount + jpeg[2:], False),
             ("jpeg header", "image/jpeg", jpeg[:2] + b"\xff\xe0\x00\x10JFIF\x00" + b"\x01" * 7 + b"\x00\x00" + (
                 b"\xff\xe0\x00\x10JFIF\x00" + b"\x02" * 9) * amount + jpeg[2:], True),
@@ -350,14 +368,17 @@ class MetadataStripTests(unittest.TestCase):
             with self.subTest(name):
                 self.assertLess(peak, len(data) * 4 + 20_000_000)
 
-        tracemalloc.start()
-        try:
-            with self.assertRaisesRegex(InvalidImageError, "Missing HEIC picture data"):
-                strip_metadata(heic(heic(0, sources).index(b"PICTURE"), sources), "image/heic")
-            peak = tracemalloc.get_traced_memory()[1]
-        finally:
-            tracemalloc.stop()
-        self.assertLess(peak, len(sources) * 4 + 20_000_000)
+        for extra, message in ((sources, "Missing HEIC picture data"), (boxes, "Repeated HEIC metadata box")):
+            data = heic(heic(0, extra).index(b"PICTURE"), extra)
+            tracemalloc.start()
+            try:
+                with self.assertRaisesRegex(InvalidImageError, message):
+                    strip_metadata(data, "image/heic")
+                peak = tracemalloc.get_traced_memory()[1]
+            finally:
+                tracemalloc.stop()
+            with self.subTest(message):
+                self.assertLess(peak, len(data) * 4 + 20_000_000)
 
     def test_webp_drops_exif_and_xmp_but_keeps_orientation_and_animation(self) -> None:
         still = encode(picture(mode="RGBA"), "WEBP", lossless=True, exif=private_exif(3), xmp=SECRET)
@@ -685,6 +706,56 @@ class MetadataStripTests(unittest.TestCase):
             with self.subTest(content_type):
                 self.assertLess(time.process_time() - began, 3)
                 self.assertIn(b"\x07" * size, cleaned)
+
+    def test_overlapping_tiff_directories_are_rejected(self) -> None:
+        plain = encode(picture(), "TIFF")
+        offset = struct.unpack_from("<I", plain, 4)[0]
+        count = struct.unpack_from("<H", plain, offset)[0]
+        entries = plain[offset + 2:offset + 2 + count * 12]
+        amount = 1_000
+        # 12바이트씩 밀린 디렉터리가 뒤의 같은 태그 영역을 함께 쓴다. 태그 하나의 자리에 개수와 다음 위치를 겹쳐 적는다.
+        unknown = struct.pack("<HHII", 65_000, 4, 1, 0)
+
+        # 페이지로 이어진 경우: 각 디렉터리의 끝에 다음 디렉터리의 위치를 적는다.
+        pages = bytearray(plain)
+        pages += b"\x00" * (len(pages) % 2)
+        base = len(pages)
+        size = 60_000 - amount
+        pages += bytes(12 * (amount + 61_000))
+        for index in range(amount):
+            start = base + index * 12
+            struct.pack_into("<H", pages, start, size)
+            following = start + 12 if index < amount - 1 else 0
+            struct.pack_into("<I", pages, start + 2 + size * 12, following)
+        pages[base + 2 + amount * 12:base + 2 + amount * 12 + len(entries)] = entries
+        struct.pack_into("<I", pages, 4, base)
+
+        # 버리는 하위 디렉터리로 가리킨 경우.
+        base = len(plain)
+        children = plain + (struct.pack("<H", 60_000) + b"\x00" * 10) * amount + unknown * 61_000
+        table = len(children)
+        children += struct.pack(f"<{amount}I", *(base + index * 12 for index in range(amount)))
+        directory = len(children)
+        children += struct.pack("<H", count + 1) + entries + struct.pack("<HHII", 34665, 4, amount, table) + b"\x00" * 4
+        children = children[:4] + struct.pack("<I", directory) + children[8:]
+        for name, data in (("pages", bytes(pages)), ("children", children)):
+            began = time.process_time()
+            with self.subTest(name):
+                with self.assertRaisesRegex(InvalidImageError, "TIFF director"):
+                    strip_metadata(data, "image/tiff")
+                self.assertLess(time.process_time() - began, 3)
+
+        # 값이 하나뿐인 태그의 개수를 부풀리면 페이지마다 큰 표를 다시 읽게 된다.
+        wide = struct.pack("<HHII", 259, 3, 100_000, 8)
+        listed = b"".join(
+            wide if struct.unpack_from("<H", entries, at)[0] == 259 else entries[at:at + 12]
+            for at in range(0, len(entries), 12)
+        )
+        self.assertIn(wide, listed)
+        data = plain + b"\x01\x00" * 100_000
+        data = data[:4] + struct.pack("<I", len(data)) + data[8:] + struct.pack("<H", count) + listed + b"\x00" * 4
+        with self.assertRaisesRegex(InvalidImageError, "Invalid TIFF image tag"):
+            strip_metadata(data, "image/tiff")
 
     def test_tiff_pages_sharing_a_large_piece_table_are_rejected(self) -> None:
         pieces = 50_000
