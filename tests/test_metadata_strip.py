@@ -643,6 +643,23 @@ class MetadataStripTests(unittest.TestCase):
                 self.assertEqual(
                     Image.open(io.BytesIO(cleaned)).tobytes(), Image.open(io.BytesIO(plain)).tobytes()
                 )
+                # 그림 데이터가 버린 값까지 덮으면 거부한다.
+                offset = struct.unpack_from("<I", data, 4)[0]
+                for start in range(offset + 2, len(data) - 4, 12):
+                    if struct.unpack_from("<H", data, start)[0] == 279:
+                        data = data[:start + 8] + struct.pack("<I", offset - 8) + data[start + 12:]
+                with self.assertRaisesRegex(InvalidImageError, "overlaps"):
+                    strip_metadata(data, "image/tiff")
+        profile = struct.pack(">I", 128) + b"\x00" * 32 + b"acsp" + b"\x00" * 88
+        data = with_tag(plain, 34675, 7, len(profile + SECRET), profile + SECRET)
+        self.assertNotIn(SECRET, strip_metadata(data, "image/tiff"))
+        offset = struct.unpack_from("<I", data, 4)[0]
+        starts = {struct.unpack_from("<H", data, at)[0]: at for at in range(offset + 2, len(data) - 4, 12)}
+        data = bytearray(data)
+        struct.pack_into("<I", data, starts[273] + 8, offset - len(SECRET))
+        struct.pack_into("<I", data, starts[279] + 8, len(SECRET))
+        with self.assertRaisesRegex(InvalidImageError, "overlaps"):
+            strip_metadata(bytes(data), "image/tiff")
         # 그림을 푸는 데 필요한 태그면 파일을 거부한다.
         for tag, kind, amount, value in (
             (262, 2, len(text), text), (258, 3, 8, SECRET.ljust(16, b"\x00")), (339, 2, len(text), text),
@@ -705,7 +722,9 @@ class MetadataStripTests(unittest.TestCase):
 
         tracemalloc.start()
         try:
-            strip_metadata(tiff(318, 319, 320, 532), "image/tiff")
+            # 버리는 값이 그림을 덮으므로 거부한다.
+            with self.assertRaisesRegex(InvalidImageError, "overlaps"):
+                strip_metadata(tiff(318, 319, 320, 532), "image/tiff")
             peak = tracemalloc.get_traced_memory()[1]
         finally:
             tracemalloc.stop()

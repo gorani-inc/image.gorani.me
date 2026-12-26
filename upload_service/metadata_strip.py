@@ -2,7 +2,8 @@
 
 다시 압축하지 않고 컨테이너 구조만 고쳐 화질과 색(ICC)을 그대로 둔다. 남길 것을 정해 두고 나머지를
 버리므로, 모르는 블록에 든 정보도 남지 않는다. 구조를 끝까지 읽지 못하면 원본을 저장하지 않도록
-InvalidImageError 를 낸다. 화면에 필요한 회전 값은 호출하는 쪽이 넘겨 다시 넣는다.
+InvalidImageError 를 낸다. 화면에 필요한 회전 값은 호출하는 쪽이 넘겨 다시 넣는다. 색 프로필은 통째로
+남기므로 그 안의 설명과 제조사 이름도 남는다.
 
 기기와 편집기가 넣는 정보를 빼는 것이 목적이다. 압축된 그림 데이터와 HEIC 의 해독 설정(VPS·SPS·PPS)
 안에 일부러 숨긴 내용은 PNG 만 확인한다. 다른 형식은 그림을 전부 풀어야 압축의 끝을 알 수 있어 그대로 옮긴다.
@@ -500,7 +501,10 @@ def _strip_gif(data: bytes, _orientation: int) -> bytes:
 
 
 def _tiff_private_ranges(data: bytes, order: str, offsets: list[int]) -> list[tuple[int, int]]:
-    """디렉터리 표와 버리는 태그의 값이 놓인 구간. 버리는 하위 디렉터리는 안의 값까지 모은다."""
+    """디렉터리 표와 버리는 태그의 값이 놓인 구간. 버리는 하위 디렉터리는 안의 값까지 모은다.
+
+    페이지의 그림 태그 가운데 규격에 맞지 않아 버린 것은 호출하는 쪽이 따로 모은다.
+    """
     ranges: list[tuple[int, int]] = []
     # 축소본(330)은 본 그림과 색 정보 값을 함께 쓰기도 하므로 그림 태그의 값은 막지 않는다.
     pictures = set(offsets)
@@ -591,6 +595,13 @@ def _strip_tiff(data: bytes, _orientation: int) -> bytes:
     output[:8] = data[:8]
 
     kept: list[tuple[int, int]] = []
+    dropped: list[tuple[int, int]] = []
+
+    def drop(start: int, size: int) -> None:
+        # 그림 데이터가 이 자리를 덮으면 버린 값이 다시 복사된다.
+        dropped.append((start, start + size))
+        if len(dropped) > _MAX_PIECES:
+            raise InvalidImageError("Too many TIFF tags")
 
     def keep(start: int, size: int) -> None:
         # 크기를 파일 끝까지 부풀리면 그림 뒤의 정보가 그림 데이터로 남는다.
@@ -623,19 +634,22 @@ def _strip_tiff(data: bytes, _orientation: int) -> bytes:
                 continue
             if tag in found:
                 raise InvalidImageError("Repeated TIFF tag")
+            size = _TIFF_TYPE_SIZES.get(kind, 0) * amount
+            value = start + 8 if size <= 4 else struct.unpack_from(order + "I", data, start + 8)[0]
             kinds, limit = _TIFF_TAGS[tag]
             if tag in {258, 338, 339}:
                 limit = _TIFF_MAX_SAMPLES
             if kind not in kinds or 0 < limit < amount:
                 if tag in _TIFF_OPTIONAL:
+                    if size > 4:
+                        drop(value, size)
                     continue
                 raise InvalidImageError("Invalid TIFF image tag")
-            size = _TIFF_TYPE_SIZES[kind] * amount
-            value = start + 8
-            if size > 4:
-                value = struct.unpack_from(order + "I", data, start + 8)[0]
             if tag == 34675:
-                size = _colour_profile_size(data[value:value + 40], min(size, len(data) - value))
+                whole, size = size, _colour_profile_size(data[value:value + 40], min(size, len(data) - value))
+                if whole > max(size, 4):
+                    # 머리말에 적힌 크기 뒤에 붙은 내용과, 디코더가 쓰지 않는 프로필.
+                    drop(value + size, whole - size)
                 if not size:
                     continue
             if tag in _TIFF_CHECKED_TAGS:
@@ -647,7 +661,9 @@ def _strip_tiff(data: bytes, _orientation: int) -> bytes:
         if 320 in found:
             if numbers.get(262) != (3,):
                 # 색상표를 쓰지 않는 그림에 붙은 표에는 다른 내용을 넣을 수 있다.
-                del found[320]
+                _, _, value, size = found.pop(320)
+                if size > 4:
+                    drop(value, size)
             elif bits > 16 or found[320][1] != 3 << bits:
                 raise InvalidImageError("Invalid TIFF colour map")
         entries: list[bytes] = []
@@ -675,7 +691,7 @@ def _strip_tiff(data: bytes, _orientation: int) -> bytes:
         directory = struct.pack(order + "H", len(entries)) + b"".join(entries) + struct.pack(order + "I", following)
         output[offset:end + 4] = directory.ljust(end + 4 - offset, b"\x00")
         offset = following
-    if _ranges_overlap(kept, _tiff_private_ranges(data, order, sorted(seen))):
+    if _ranges_overlap(kept, dropped + _tiff_private_ranges(data, order, sorted(seen))):
         raise InvalidImageError("TIFF picture overlaps private data")
     _copy_ranges(data, output, kept)
     return bytes(output)
