@@ -524,6 +524,42 @@ class MetadataStripTests(unittest.TestCase):
             with self.assertRaises(InvalidImageError):
                 strip_metadata(broken, "image/heic")
 
+    def test_data_after_fixed_size_blocks_is_rejected(self) -> None:
+        def longer(data: bytes, kind: bytes) -> bytes:
+            """상자 뒤에 정보를 붙이고, 그 상자를 감싸는 상자의 크기도 맞춘다."""
+            changed = bytearray(data)
+            start = data.index(kind) - 4
+            end = start + struct.unpack_from(">I", data, start)[0]
+            for name in {b"meta", b"iprp", b"ipco", kind}:
+                outer = data.find(name) - 4
+                size = struct.unpack_from(">I", data, outer)[0] if outer >= 0 else 0
+                if outer <= start and end <= outer + size:
+                    struct.pack_into(">I", changed, outer, size + len(SECRET))
+            changed[end:end] = SECRET
+            return bytes(changed)
+
+        picture_at = heic(0).index(b"PICTURE")
+        strip_metadata(heic(picture_at), "image/heic")
+        for kind in (b"pitm", b"iloc", b"ipma", b"irot"):
+            with self.subTest(kind=kind), self.assertRaisesRegex(InvalidImageError, "Invalid HEIC"):
+                strip_metadata(longer(heic(picture_at + len(SECRET)), kind), "image/heic")
+
+        body = struct.pack(">IIB", 2835, 2835, 1) + SECRET
+        chunk = struct.pack(">I", len(body)) + b"pHYs" + body + struct.pack(">I", zlib.crc32(b"pHYs" + body))
+        png = encode(picture(), "PNG")
+        with self.assertRaisesRegex(InvalidImageError, "PNG chunk size"):
+            strip_metadata(png[:33] + chunk + png[33:], "image/png")
+
+        webp = encode(picture(mode="RGBA"), "WEBP", lossless=True, exif=private_exif())
+        self.assertEqual(webp[12:16], b"VP8X")
+        extra = SECRET + b"\x00" * (len(SECRET) & 1)
+        webp = (
+            b"RIFF" + struct.pack("<I", len(webp) - 8 + len(extra)) + b"WEBPVP8X" + struct.pack("<I", 10 + len(extra))
+            + webp[20:30] + extra + webp[30:]
+        )
+        with self.assertRaisesRegex(InvalidImageError, "WebP chunk size"):
+            strip_metadata(webp, "image/webp")
+
     def test_heic_tables_cut_short_are_rejected_without_other_errors(self) -> None:
         # 파일만 자르면 바깥 상자 크기에서 먼저 걸리므로, meta 크기를 맞춰 표 안쪽이 잘린 경우를 만든다.
         data = heic(heic(0).index(b"PICTURE"))

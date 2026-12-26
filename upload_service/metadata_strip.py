@@ -17,6 +17,16 @@ _PNG_SIGNATURE = b"\x89PNG\r\n\x1a\n"
 _PNG_KEEP = frozenset(
     b"IHDR PLTE IDAT IEND tRNS gAMA cHRM sRGB cICP mDCV cLLI sBIT bKGD hIST pHYs acTL fcTL fdAT".split()
 )
+# 크기가 정해진 블록. 더 길면 뒤에 다른 내용이 붙은 것이다.
+_PNG_SIZES = {
+    b"IHDR": 13, b"IEND": 0, b"gAMA": 4, b"cHRM": 32, b"sRGB": 1, b"cICP": 4, b"mDCV": 24, b"cLLI": 8,
+    b"pHYs": 9, b"acTL": 8, b"fcTL": 26,
+}
+_WEBP_SIZES = {b"VP8X": 10, b"ANIM": 6}
+_HEIC_PROPERTY_SIZES = {
+    b"ispe": 12, b"irot": 1, b"imir": 1, b"clap": 32, b"pasp": 8, b"rloc": 12, b"lsel": 2, b"clli": 4,
+    b"mdcv": 24, b"amve": 8,
+}
 _WEBP_KEEP = frozenset({b"VP8 ", b"VP8L", b"VP8X", b"ALPH", b"ANIM", b"ANMF", b"ICCP"})
 _WEBP_EXIF_FLAG, _WEBP_XMP_FLAG = 0x08, 0x04
 _GIF_LOOP_APPLICATIONS = frozenset({b"NETSCAPE2.0", b"ANIMEXTS1.0"})
@@ -156,6 +166,8 @@ def _strip_png(data: bytes, orientation: int) -> bytes:
         kind = data[position + 4:position + 8]
         if end > len(data):
             raise InvalidImageError("Truncated PNG chunk")
+        if length != _PNG_SIZES.get(kind, length):
+            raise InvalidImageError("Invalid PNG chunk size")
         if kind in _PNG_KEEP:
             output.append(data[position:end])
         elif kind == b"iCCP":
@@ -196,6 +208,8 @@ def _strip_webp(data: bytes, orientation: int) -> bytes:
     for kind, payload in _riff_chunks(data, 12, limit):
         if kind not in _WEBP_KEEP:
             continue
+        if len(payload) != _WEBP_SIZES.get(kind, len(payload)):
+            raise InvalidImageError("Invalid WebP chunk size")
         if kind == b"VP8X":
             extended = True
             flags = payload[0] & ~(_WEBP_EXIF_FLAG | _WEBP_XMP_FLAG)
@@ -480,8 +494,13 @@ def _copy_heic_meta(
     for kind, _, body, end in _iso_boxes(data, *boxes[b"iprp"]):
         if kind == b"ipco":
             _copy_heic_boxes(data, output, body, end, _HEIC_KEEP_PROPERTIES)
+            for name, _, first, last in _iso_boxes(data, body, end):
+                if last - first != _HEIC_PROPERTY_SIZES.get(name, last - first):
+                    raise InvalidImageError("Invalid HEIC property size")
         elif kind != b"ipma":
             raise InvalidImageError("Unsupported HEIC property box")
+        elif _heic_associations_end(data, body, end) != end:
+            raise InvalidImageError("Invalid HEIC property table")
     if b"iref" in boxes:
         body, end = boxes[b"iref"]
         size = 2 if data[body] == 0 else 4
@@ -524,7 +543,9 @@ def _copy_heic_meta(
                 raise InvalidImageError("HEIC picture is outside the image data")
             output[first:last] = data[first:last]
             ready.add(item_id)
-    body = boxes[b"pitm"][0]
+    body, end = boxes[b"pitm"]
+    if end - body != (6 if data[body] == 0 else 8):
+        raise InvalidImageError("Invalid HEIC primary item")
     primary = struct.unpack_from(">H" if data[body] == 0 else ">I", data, body + 4)[0]
     sources = _heic_source_items(data, *boxes[b"iref"], visible) if b"iref" in boxes else {}
     # 실제 그림 데이터까지 이어지는 항목만 쓸 수 있다. 재료가 없거나 서로를 가리키면 보여 줄 그림이 없다.
@@ -536,6 +557,18 @@ def _copy_heic_meta(
         raise InvalidImageError("Missing HEIC picture data")
     if _ranges_overlap(kept, private):
         raise InvalidImageError("HEIC picture overlaps private data")
+
+
+def _heic_associations_end(data: bytes, body: int, limit: int) -> int:
+    """항목마다 속성 번호를 적은 표(ipma)가 실제로 끝나는 위치."""
+    number_size, index_size = 4 if data[body] else 2, 2 if data[body + 3] & 1 else 1
+    position = body + 8
+    for _ in range(struct.unpack_from(">I", data, body + 4)[0]):
+        position += number_size
+        if position >= limit:
+            break
+        position += 1 + data[position] * index_size
+    return position
 
 
 def _heic_source_items(data: bytes, body: int, limit: int, visible: set[int]) -> dict[int, set[int]]:
@@ -596,6 +629,9 @@ def _heic_extents(data: bytes, boxes: dict[bytes, tuple[int, int]]):
             if length == 0 or first + length > area_end:
                 raise InvalidImageError("Invalid HEIC item range")
             yield item_id, first, first + length
+    if position != limit:
+        # 표 뒤에 붙은 내용은 그림이 아니므로 남기지 않는다.
+        raise InvalidImageError("Invalid HEIC location table")
 
 
 _STRIPPERS = {
