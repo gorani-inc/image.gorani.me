@@ -518,6 +518,18 @@ def _tiff_private_ranges(
     # 겹쳐 놓은 디렉터리를 거듭 훑지 않는다. 깨진 하위 디렉터리의 개수는 믿을 수 없어 조금 넉넉히 둔다.
     remaining = len(data) + _MAX_PIECES * 12
     listed = 0
+
+    def visit(parent: int, children: set[int], is_picture: bool) -> None:
+        if is_picture:
+            child_pictures.setdefault(parent, set()).update(children)
+        children = children - seen
+        seen.update(children)
+        if is_picture:
+            pictures.update(children)
+        waiting.extend(children)
+        if len(seen) > len(offsets) + _TIFF_MAX_CHILD_DIRECTORIES:
+            raise InvalidImageError("Too many TIFF directories")
+
     while waiting:
         offset = waiting.pop()
         if offset + 2 > len(data):
@@ -543,15 +555,12 @@ def _tiff_private_ranges(
                 if amount > _TIFF_MAX_CHILD_DIRECTORIES or listed > _MAX_PIECES:
                     raise InvalidImageError("Too many TIFF directories")
                 children = set(struct.unpack_from(f"{order}{amount}I", data, value))
-                if tag == 330 and offset in pictures:
-                    child_pictures.setdefault(offset, set()).update(children)
-                children -= seen
-                seen |= children
-                if tag == 330 and offset in pictures:
-                    pictures |= children
-                waiting.extend(children)
-                if len(seen) > len(offsets) + _TIFF_MAX_CHILD_DIRECTORIES:
-                    raise InvalidImageError("Too many TIFF directories")
+                visit(offset, children, tag == 330 and offset in pictures)
+        if offset not in pages and end + 4 <= len(data):
+            # 하위 디렉터리도 페이지처럼 다음 디렉터리로 이어질 수 있다.
+            following = struct.unpack_from(order + "I", data, end)[0]
+            if following:
+                visit(offset, {following}, offset in pictures)
     pixels = {offset: size.get(256, 0) * size.get(257, 0) for offset, size in dimensions.items()}
     # 작은 페이지부터 따라가면, 여러 페이지가 함께 가리키는 하위 그림은 가장 작은 페이지와 비교된다.
     visited = set(offsets)
