@@ -156,6 +156,42 @@ class MetadataStripTests(unittest.TestCase):
         for payload in (SECRET + b"\x00\x00" + SECRET, named[:-8], SECRET):
             self.assertEqual(strip_metadata(with_chunks((b"iCCP", payload)), "image/png"), plain)
 
+    def test_png_with_data_after_the_picture_is_rejected(self) -> None:
+        def chunk(kind: bytes, body: bytes) -> bytes:
+            return struct.pack(">I", len(body)) + kind + body + struct.pack(">I", zlib.crc32(kind + body))
+
+        def png(*chunks: tuple[bytes, bytes], interlaced: int = 0) -> bytes:
+            header = struct.pack(">IIBBBBB", 9, 5, 8, 2, 0, 0, interlaced)
+            return b"".join((b"\x89PNG\r\n\x1a\n", chunk(b"IHDR", header), *(chunk(*item) for item in chunks), chunk(b"IEND", b"")))
+
+        rows = b"\x00" * (5 * (1 + 9 * 3))
+        # 9x5 를 비월 주사로 나누면 단계마다 (너비, 줄 수)가 이렇게 된다.
+        laced = b"".join(b"\x00" * (lines * (1 + width * 3)) for width, lines in ((2, 1), (1, 1), (3, 1), (2, 2), (5, 1), (4, 3), (9, 2)))
+        stream = zlib.compress(rows)
+        control = struct.pack(">IIIIHHBB", 9, 5, 0, 0, 1, 10, 0, 0)
+
+        def moving(second: bytes) -> bytes:
+            return png(
+                (b"acTL", struct.pack(">II", 2, 0)), (b"fcTL", struct.pack(">I", 0) + control), (b"IDAT", stream),
+                (b"fcTL", struct.pack(">I", 1) + control), (b"fdAT", struct.pack(">I", 2) + second),
+            )
+
+        for data in (
+            png((b"IDAT", stream)), png((b"IDAT", stream[:5]), (b"IDAT", stream[5:]), (b"IDAT", b"")),
+            png((b"IDAT", zlib.compress(laced)), interlaced=1), moving(stream),
+        ):
+            self.assertEqual(strip_metadata(data, "image/png"), data)
+            self.assertEqual(len(frames(data)), 2 if b"acTL" in data else 1)
+        for name, data in {
+            "same chunk": png((b"IDAT", stream + SECRET)),
+            "next chunk": png((b"IDAT", stream), (b"IDAT", SECRET)),
+            "inside the stream": png((b"IDAT", zlib.compress(rows + SECRET))),
+            "inside an interlaced stream": png((b"IDAT", zlib.compress(laced + SECRET)), interlaced=1),
+            "animation frame": moving(stream + SECRET),
+        }.items():
+            with self.subTest(name), self.assertRaisesRegex(InvalidImageError, "after PNG image"):
+                strip_metadata(data, "image/png")
+
     def test_webp_drops_exif_and_xmp_but_keeps_orientation_and_animation(self) -> None:
         still = encode(picture(mode="RGBA"), "WEBP", lossless=True, exif=private_exif(3), xmp=SECRET)
         self.assert_clean(still, strip_metadata(still, "image/webp", 3), 3)

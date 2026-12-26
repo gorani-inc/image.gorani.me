@@ -17,6 +17,9 @@ _PNG_SIGNATURE = b"\x89PNG\r\n\x1a\n"
 _PNG_KEEP = frozenset(
     b"IHDR PLTE IDAT IEND tRNS gAMA cHRM sRGB cICP mDCV cLLI sBIT bKGD hIST pHYs acTL fcTL fdAT".split()
 )
+_PNG_CHANNELS = {0: 1, 2: 3, 3: 1, 4: 2, 6: 4}
+# 비월 주사(Adam7)의 단계별 시작 위치와 간격.
+_PNG_PASSES = ((0, 0, 8, 8), (4, 0, 8, 8), (0, 4, 4, 8), (2, 0, 4, 4), (0, 2, 2, 4), (1, 0, 2, 2), (0, 1, 1, 2))
 # 색 프로필의 끝을 찾으려고 푸는 최대 크기. 실제 프로필은 몇 MB를 넘지 않는다.
 _PNG_MAX_PROFILE_BYTES = 16 * 1024 * 1024
 # 크기가 정해진 블록. 더 길면 뒤에 다른 내용이 붙은 것이다.
@@ -171,9 +174,40 @@ def _png_colour_profile(payload: bytes) -> bytes:
     return _png_chunk(b"iCCP", b"ICC Profile\x00" + profile[:len(profile) - len(reader.unused_data)])
 
 
+def _png_pixel_bytes(header: bytes, width: int, height: int) -> int:
+    """압축을 푼 그림 데이터의 크기. 줄마다 앞에 1바이트가 더 있다."""
+    bits = header[8] * _PNG_CHANNELS.get(header[9], 0)
+    total = 0
+    for left, top, across, down in _PNG_PASSES if header[12] else ((0, 0, 1, 1),):
+        columns, rows = (width - left + across - 1) // across, (height - top + down - 1) // down
+        if columns > 0 and rows > 0:
+            total += rows * (1 + (columns * bits + 7) // 8)
+    return total
+
+
+def _check_png_pixels(pieces: list[bytes], limit: int) -> None:
+    """그림 데이터의 압축이 끝난 뒤나 그림 크기를 넘는 자리에 다른 내용이 있으면 거부한다."""
+    reader = zlib.decompressobj()
+    total = 0
+    for piece in pieces:
+        while piece:
+            try:
+                total += len(reader.decompress(piece, 65536))
+            except zlib.error as exc:
+                raise InvalidImageError("Invalid PNG image data") from exc
+            if reader.unused_data or total > limit:
+                raise InvalidImageError("Unexpected data after PNG image")
+            piece = reader.unconsumed_tail
+
+
 def _strip_png(data: bytes, orientation: int) -> bytes:
     if data[:8] != _PNG_SIGNATURE:
         raise InvalidImageError("Invalid PNG header")
+    if data[12:16] != b"IHDR":
+        raise InvalidImageError("Missing PNG header chunk")
+    header = data[16:29]
+    # 첫 그림과, 애니메이션이면 fcTL 마다 시작하는 프레임. 크기와 압축 데이터 조각을 모은다.
+    pictures: list[tuple[int, int, list[bytes]]] = [(*struct.unpack_from(">II", header), [])]
     output = [_PNG_SIGNATURE]
     position = 8
     while True:
@@ -190,9 +224,16 @@ def _strip_png(data: bytes, orientation: int) -> bytes:
             output.append(_png_colour_profile(data[position + 8:end - 4]))
         elif not kind[0] & 0x20:
             raise InvalidImageError("Unsupported PNG chunk")
+        if kind == b"fcTL":
+            pictures.append((*struct.unpack_from(">II", data, position + 12), []))
+        elif kind in {b"IDAT", b"fdAT"}:
+            # fdAT 는 앞 4바이트가 순서 번호다.
+            pictures[-1][2].append(data[position + (8 if kind == b"IDAT" else 12):end - 4])
         if kind == b"IHDR" and orientation != 1:
             output.append(_png_chunk(b"eXIf", _orientation_tiff(orientation)))
         if kind == b"IEND":
+            for width, height, pieces in pictures:
+                _check_png_pixels(pieces, _png_pixel_bytes(header, width, height))
             return b"".join(output)
         position = end
 
