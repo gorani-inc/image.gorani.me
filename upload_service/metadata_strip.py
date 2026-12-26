@@ -36,7 +36,7 @@ _HEIC_PROPERTY_SIZES = {
     b"mdcv": 24, b"amve": 8,
 }
 _WEBP_KEEP = frozenset({b"VP8 ", b"VP8L", b"VP8X", b"ALPH", b"ANIM", b"ANMF", b"ICCP"})
-_WEBP_EXIF_FLAG, _WEBP_XMP_FLAG = 0x08, 0x04
+_WEBP_ICC_FLAG, _WEBP_EXIF_FLAG, _WEBP_XMP_FLAG = 0x20, 0x08, 0x04
 _GIF_LOOP_APPLICATIONS = frozenset({b"NETSCAPE2.0", b"ANIMEXTS1.0"})
 _GIF_COLOUR_PROFILE = b"ICCRGBG1012"
 _TIFF_TYPE_SIZES = {1: 1, 2: 1, 3: 2, 4: 4, 5: 8, 6: 1, 7: 1, 8: 2, 9: 4, 10: 8, 11: 4, 12: 8, 13: 4}
@@ -47,7 +47,8 @@ _TIFF_KEEP = frozenset(
      339, 340, 341, 529, 530, 531, 532, 34675}
 )
 # 그림을 푸는 데 필요한 표식(SOF·DHT·DAC·SOS·DQT·DNL·DRI). 예약·확장 표식은 받지 않는다.
-_JPEG_PICTURE_MARKERS = frozenset({*range(0xC0, 0xD0), 0xDA, 0xDB, 0xDC, 0xDD} - {0xC8})
+# 산술 부호화(0xC9~0xCF)는 브라우저가 표시하지 못하고, 조건 표(0xCC)에 다른 내용을 넣을 수 있어 받지 않는다.
+_JPEG_PICTURE_MARKERS = frozenset({*range(0xC0, 0xC8), 0xDA, 0xDB, 0xDC, 0xDD})
 # 안에 다시 EXIF 를 담을 수 있는 JPEG 계열 압축은 받지 않는다.
 _TIFF_COMPRESSIONS = frozenset({1, 2, 3, 4, 5, 8, 32773, 32946, 34925, 50000})
 _TIFF_DATA_TAGS = ((273, 279), (324, 325))
@@ -90,6 +91,25 @@ def _orientation_tiff(orientation: int) -> bytes:
     return b"MM\x00\x2a" + struct.pack(">IHHHIHHI", 8, 1, 274, 3, 1, orientation, 0, 0)
 
 
+def _colour_profile(profile: bytes) -> bytes:
+    """색 프로필에서 머리말에 적힌 크기까지만 남긴다. 디코더가 쓰지 않는 잘못된 프로필이면 빈 값."""
+    size = int.from_bytes(profile[:4], "big")
+    return profile[:size] if 128 <= size <= len(profile) and profile[36:40] == b"acsp" else b""
+
+
+def _jpeg_colour_profile(parts: list[bytes]) -> bytes:
+    """순서 번호와 개수가 앞에 붙어 나뉜 색 프로필을 이어 붙여 정리한 뒤 다시 나눈다."""
+    parts = sorted(parts, key=lambda part: part[:1])
+    if len(parts) > 255 or any(part[:2] != bytes((number, len(parts))) for number, part in enumerate(parts, 1)):
+        return b""
+    profile = _colour_profile(b"".join(part[2:] for part in parts))
+    pieces = [profile[start:start + 65519] for start in range(0, len(profile), 65519)]
+    return b"".join(
+        b"\xff\xe2" + struct.pack(">H", len(piece) + 16) + b"ICC_PROFILE\x00" + bytes((number, len(pieces))) + piece
+        for number, piece in enumerate(pieces, 1)
+    )
+
+
 def _strip_jpeg(data: bytes, orientation: int) -> bytes:
     if data[:2] != b"\xff\xd8":
         raise InvalidImageError("Invalid JPEG header")
@@ -99,6 +119,7 @@ def _strip_jpeg(data: bytes, orientation: int) -> bytes:
         exif = b"\xff\xe1" + struct.pack(">H", len(payload) + 2) + payload
     header: list[bytes] = []
     body: list[bytes] = []
+    profile: list[bytes] = []
     position = 2
     has_scan = False
     while position < len(data) or not has_scan:
@@ -126,7 +147,7 @@ def _strip_jpeg(data: bytes, orientation: int) -> bytes:
                 jfif = payload[:12] + b"\x00\x00"
                 header.append(b"\xff\xe0" + struct.pack(">H", len(jfif) + 2) + jfif)
         elif marker == 0xE2 and payload.startswith(b"ICC_PROFILE\x00"):
-            body.append(segment)
+            profile.append(payload[12:])
         elif marker == 0xEE and payload.startswith(b"Adobe") and len(payload) >= 12:
             # 색 변환 값은 앞 12바이트에 있다. 뒤에 붙은 것은 버린다.
             body.append(b"\xff\xee" + struct.pack(">H", 14) + payload[:12])
@@ -143,7 +164,7 @@ def _strip_jpeg(data: bytes, orientation: int) -> bytes:
             end = _jpeg_scan_end(data, position)
             body.append(data[position:end])
             position = end
-    return b"".join((b"\xff\xd8", *header, exif, *body, b"\xff\xd9"))
+    return b"".join((b"\xff\xd8", *header, exif, _jpeg_colour_profile(profile), *body, b"\xff\xd9"))
 
 
 def _jpeg_table_end(marker: int, payload: bytes) -> int:
@@ -152,15 +173,15 @@ def _jpeg_table_end(marker: int, payload: bytes) -> int:
         return 2
     if marker == 0xDA:
         return 4 + 2 * payload[0]
-    if 0xC0 <= marker <= 0xCF and marker not in {0xC4, 0xC8, 0xCC}:
+    if 0xC0 <= marker <= 0xC7 and marker != 0xC4:
         return 6 + 3 * payload[5]
     position = 0
-    while marker in {0xC4, 0xDB} and position < len(payload):
+    while position < len(payload):
         if marker == 0xDB:
             position += 129 if payload[position] >> 4 else 65
         else:
             position += 17 + sum(payload[position + 1:position + 17])
-    return position if marker in {0xC4, 0xDB} else len(payload)
+    return position
 
 
 def _jpeg_scan_end(data: bytes, position: int) -> int:
@@ -200,16 +221,20 @@ def _png_size_limit(kind: bytes, header: bytes, colours: int) -> int | None:
 
 def _png_colour_profile(payload: bytes) -> bytes:
     """색 프로필은 압축된 그대로 두고, 자유롭게 적는 이름과 압축 데이터 뒤에 붙은 내용을 뺀다."""
-    _, _, profile = payload.partition(b"\x00")
+    _, _, compressed = payload.partition(b"\x00")
     reader = zlib.decompressobj()
     try:
-        reader.decompress(profile[1:], _PNG_MAX_PROFILE_BYTES)
+        original = reader.decompress(compressed[1:], _PNG_MAX_PROFILE_BYTES)
     except zlib.error:
         return b""
-    if profile[:1] != b"\x00" or not reader.eof:
+    profile = _colour_profile(original)
+    if compressed[:1] != b"\x00" or not reader.eof or not profile:
         # 끝까지 풀리지 않는 프로필은 색에 쓰이지 않고 다른 내용일 수 있어 버린다.
         return b""
-    return _png_chunk(b"iCCP", b"ICC Profile\x00" + profile[:len(profile) - len(reader.unused_data)])
+    compressed = compressed[1:len(compressed) - len(reader.unused_data)]
+    if profile != original:
+        compressed = zlib.compress(profile)
+    return _png_chunk(b"iCCP", b"ICC Profile\x00\x00" + compressed)
 
 
 def _png_pixel_bytes(header: bytes, width: int, height: int) -> int:
@@ -321,6 +346,7 @@ def _strip_webp(data: bytes, orientation: int) -> bytes:
     chunks: list[bytes] = []
     extended = False
     _reject_repeated_webp([kind for kind, _ in _riff_chunks(data, 12, limit)])
+    profile = _colour_profile(dict(_riff_chunks(data, 12, limit)).get(b"ICCP", b""))
     for kind, payload in _riff_chunks(data, 12, limit):
         if kind not in _WEBP_KEEP:
             continue
@@ -331,7 +357,13 @@ def _strip_webp(data: bytes, orientation: int) -> bytes:
             flags = payload[0] & ~(_WEBP_EXIF_FLAG | _WEBP_XMP_FLAG)
             if orientation != 1:
                 flags |= _WEBP_EXIF_FLAG
+            if not profile:
+                flags &= ~_WEBP_ICC_FLAG
             payload = bytes((flags,)) + payload[1:]
+        elif kind == b"ICCP":
+            if not profile:
+                continue
+            payload = profile
         elif kind == b"ANMF":
             # 애니메이션 프레임은 앞 16바이트가 위치·시간이고 뒤에 다시 청크가 이어진다.
             _reject_repeated_webp([inner for inner, _ in _riff_chunks(payload, 16, len(payload))])
@@ -363,7 +395,14 @@ def _gif_extension(block: bytes) -> bytes:
         return b""
     name, position = payload[:11], 11
     if name == _GIF_COLOUR_PROFILE:
-        return block
+        original = b""
+        while payload[position]:
+            original += payload[position + 1:position + 1 + payload[position]]
+            position += payload[position] + 1
+        profile = _colour_profile(original)
+        pieces = [profile[start:start + 255] for start in range(0, len(profile), 255)]
+        blocks = b"".join(bytes((len(piece),)) + piece for piece in pieces)
+        return b"\x21\xff\x0b" + name + blocks + b"\x00" if profile else b""
     if name in _GIF_LOOP_APPLICATIONS:
         while payload[position]:
             if payload[position] >= 3 and payload[position + 1] == 1:
@@ -509,6 +548,11 @@ def _strip_tiff(data: bytes, _orientation: int) -> bytes:
             value = start + 8
             if size > 4:
                 value = struct.unpack_from(order + "I", data, start + 8)[0]
+            if tag == 34675:
+                size = len(_colour_profile(data[value:value + size]))
+                if not size:
+                    continue
+            if size > 4:
                 keep(value, size)
             if tag in _TIFF_CHECKED_TAGS:
                 if kind not in {3, 4} or tag in numbers or amount > _MAX_PIECES:
@@ -640,9 +684,16 @@ def _copy_heic_meta(
     for kind, _, body, end in _iso_boxes(data, *boxes[b"iprp"]):
         if kind == b"ipco":
             _copy_heic_boxes(data, output, body, end, _HEIC_KEEP_PROPERTIES)
-            for name, _, first, last in _iso_boxes(data, body, end):
+            for name, box, first, last in _iso_boxes(data, body, end):
                 if last - first != _heic_property_size(name, data[first:last]):
                     raise InvalidImageError("Invalid HEIC property size")
+                if name == b"colr" and data[first:first + 4] in {b"prof", b"rICC"}:
+                    profile = _colour_profile(data[first + 4:last])
+                    output[first + 4:last] = profile.ljust(last - first - 4, b"\x00")
+                    if not profile:
+                        # 속성은 순서로 가리키므로 자리는 빈 상자로 남긴다.
+                        output[first:first + 4] = b"\x00" * 4
+                        output[box + 4:box + 8] = b"free"
         elif kind != b"ipma":
             raise InvalidImageError("Unsupported HEIC property box")
         elif _heic_associations_end(data, body, end) != end:

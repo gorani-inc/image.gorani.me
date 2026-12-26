@@ -235,6 +235,16 @@ class MetadataStripTests(unittest.TestCase):
             with self.subTest(marker=marker), self.assertRaisesRegex(InvalidImageError, "JPEG segment size"):
                 strip_metadata(changed, "image/jpeg")
 
+        # 산술 부호화 JPEG 는 받지 않는다.
+        table = jpeg.index(b"\xff\xdb")
+        frame = jpeg.index(b"\xff\xc0")
+        for changed in (
+            jpeg[:table] + b"\xff\xcc" + struct.pack(">H", len(SECRET) + 2) + SECRET + jpeg[table:],
+            jpeg[:frame] + b"\xff\xc9" + jpeg[frame + 2:],
+        ):
+            with self.assertRaisesRegex(InvalidImageError, "Unsupported JPEG marker"):
+                strip_metadata(changed, "image/jpeg")
+
         webp = encode(picture(), "WEBP", lossless=True)
         moving = encode(
             picture(), "WEBP", lossless=True, save_all=True,
@@ -256,7 +266,7 @@ class MetadataStripTests(unittest.TestCase):
         plain = heic(heic(0).index(b"PICTURE"))
         for name, body in (
             (b"pixi", b"\x00" * 4 + b"\x03\x08\x08\x08"), (b"colr", b"nclx" + b"\x00" * 7),
-            (b"hvcC", hevc),
+            (b"hvcC", hevc), (b"colr", b"prof" + ImageCms.ImageCmsProfile(ImageCms.createProfile("sRGB")).tobytes()),
         ):
             for payload, accepted in ((body, True), (body + SECRET, False)):
                 # 뒤의 자리를 옮기지 않도록, 지워지는 속성(udes) 자리에 같은 크기로 넣는다.
@@ -270,7 +280,11 @@ class MetadataStripTests(unittest.TestCase):
                     at = table + entry * 14 + 6
                     data = data[:at] + struct.pack(">I", struct.unpack_from(">I", data, at)[0] + grown) + data[at + 4:]
                 with self.subTest(name=name, accepted=accepted):
-                    if accepted:
+                    if name == b"colr" and payload[:4] == b"prof":
+                        cleaned = strip_metadata(data, "image/heic")
+                        self.assertIn(box(name, body + b"\x00" * (len(payload) - len(body))), cleaned)
+                        self.assertNotIn(SECRET, cleaned)
+                    elif accepted:
                         self.assertIn(box(name, payload), strip_metadata(data, "image/heic"))
                     else:
                         with self.assertRaisesRegex(InvalidImageError, "HEIC property size"):
@@ -326,8 +340,48 @@ class MetadataStripTests(unittest.TestCase):
     def test_gif_keeps_the_colour_profile(self) -> None:
         plain = encode(picture().convert("P"), "GIF")
         start = 13 + (3 << ((plain[10] & 7) + 1))
-        profile = b"\x21\xff\x0bICCRGBG1012\x04\x01\x02\x03\x04\x02\x05\x06\x00"
-        self.assertIn(profile, strip_metadata(plain[:start] + profile + plain[start:], "image/gif"))
+        profile = ImageCms.ImageCmsProfile(ImageCms.createProfile("sRGB")).tobytes()
+
+        def with_profile(value: bytes) -> bytes:
+            pieces = [value[at:at + 255] for at in range(0, len(value), 255)]
+            blocks = b"".join(bytes((len(piece),)) + piece for piece in pieces)
+            return plain[:start] + b"\x21\xff\x0bICCRGBG1012" + blocks + b"\x00" + plain[start:]
+
+        kept = strip_metadata(with_profile(profile), "image/gif")
+        self.assertIn(with_profile(profile)[start:-len(plain) + start], kept)
+        self.assertEqual(strip_metadata(with_profile(profile + SECRET), "image/gif"), kept)
+        self.assertEqual(strip_metadata(with_profile(SECRET * 20), "image/gif"), strip_metadata(plain, "image/gif"))
+
+    def test_data_after_the_colour_profile_is_dropped(self) -> None:
+        profile = ImageCms.ImageCmsProfile(ImageCms.createProfile("sRGB")).tobytes()
+        for kind, content_type in (("JPEG", "image/jpeg"), ("PNG", "image/png"), ("WEBP", "image/webp"), ("TIFF", "image/tiff")):
+            # 두 번째 경우는 JPEG 에서 여러 구간으로 나뉜다.
+            for extra in (SECRET, SECRET * 9000):
+                before = encode(picture(), kind, icc_profile=profile + extra)
+                after = strip_metadata(before, content_type)
+                with self.subTest(kind=kind, extra=len(extra)), Image.open(io.BytesIO(after)) as image:
+                    self.assertNotIn(SECRET, after)
+                    self.assertEqual(image.info["icc_profile"].rstrip(b"\x00"), profile.rstrip(b"\x00"))
+                    self.assertEqual(frames(after), frames(before))
+            broken = strip_metadata(encode(picture(), kind, icc_profile=SECRET * 20), content_type)
+            with self.subTest(kind=kind, broken=True), Image.open(io.BytesIO(broken)) as image:
+                self.assertNotIn(SECRET, broken)
+                self.assertFalse(image.info.get("icc_profile"))
+                self.assertEqual(frames(broken), frames(encode(picture(), kind)))
+        # 번호가 맞지 않거나 번호로 셀 수 없이 많은 조각은 버린다.
+        plain = encode(picture(), "JPEG")
+        part = b"\xff\xe2" + struct.pack(">H", 16 + len(SECRET)) + b"ICC_PROFILE\x00\x01\x01" + SECRET
+        for amount in (2, 300):
+            self.assertEqual(strip_metadata(plain[:2] + part * amount + plain[2:], "image/jpeg"), strip_metadata(plain, "image/jpeg"))
+        # HEIC 속성은 순서로 가리키므로, 잘못된 프로필의 자리는 빈 상자로 남긴다.
+        broken = heic(heic(0).index(b"PICTURE")).replace(box(b"udes", SECRET), box(b"colr", b"prof" + SECRET[:11]))
+        cleaned = strip_metadata(broken, "image/heic")
+        self.assertNotIn(SECRET[:11], cleaned)
+        self.assertIn(box(b"irot", b"\x01") + box(b"free", b"\x00" * len(SECRET)), cleaned)
+        large = profile + b"\x07" * 150_000
+        large = struct.pack(">I", len(large)) + large[4:]
+        with Image.open(io.BytesIO(strip_metadata(encode(picture(), "JPEG", icc_profile=large), "image/jpeg"))) as image:
+            self.assertEqual(image.info["icc_profile"], large)
 
     def test_tiff_blanks_private_tags_on_every_page(self) -> None:
         for compression in (None, "tiff_lzw"):
