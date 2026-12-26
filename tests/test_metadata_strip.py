@@ -648,6 +648,44 @@ class MetadataStripTests(unittest.TestCase):
         with self.assertRaises(InvalidImageError):
             strip_metadata(tiff(324, 325), "image/tiff")
 
+    def test_large_pieces_shared_many_times_are_copied_once(self) -> None:
+        amount, size = 60_000, 4_000_000
+        plain = encode(picture(), "TIFF")
+        offset = struct.unpack_from("<I", plain, 4)[0]
+        count = struct.unpack_from("<H", plain, offset)[0]
+        entries = b"".join(
+            plain[start:start + 12]
+            for start in range(offset + 2, offset + 2 + count * 12, 12)
+            if struct.unpack_from("<H", plain, start)[0] not in {273, 279}
+        )
+        table = len(plain) + size
+        entries += struct.pack("<HHII", 273, 4, amount, table) + struct.pack("<HHII", 279, 4, amount, table + amount * 4)
+        tiff = bytearray(plain) + b"\x07" * size + struct.pack("<I", len(plain)) * amount + struct.pack("<I", size) * amount
+        struct.pack_into("<I", tiff, 4, len(tiff))
+        tiff += struct.pack("<H", len(entries) // 12) + entries + b"\x00" * 4
+
+        data = heic(heic(0, copies=amount, derived=(b"hvc1",)).index(b"PICTURE"), copies=amount, derived=(b"hvc1",))
+        at = data.index(b"PICTURE")
+        piece = struct.pack(">II", at, 1)
+        self.assertEqual(data.count(piece), amount)
+        data = data.replace(piece, struct.pack(">II", at + 7 + len(SECRET) * 3, size))
+        data = data[:at - 8] + box(b"mdat", data[at:] + b"\x07" * size)
+        # 여러 페이지가 같은 색 프로필을 가리키는 TIFF.
+        profile = struct.pack(">I", size + 128) + b"\x00" * 32 + b"acsp" + b"\x00" * 88 + b"\x07" * size
+        pages = bytearray(plain) + profile
+        struct.pack_into("<I", pages, 4, len(pages))
+        page = plain[offset + 2:offset + 2 + count * 12] + struct.pack("<HHII", 34675, 7, len(profile), len(plain))
+        for _ in range(30_000):
+            following = len(pages) + 2 + len(page) + 4
+            pages += struct.pack("<H", count + 1) + page + struct.pack("<I", following)
+        pages[-4:] = b"\x00" * 4
+        for content_type, value in (("image/tiff", bytes(tiff)), ("image/tiff", bytes(pages)), ("image/heic", data)):
+            began = time.process_time()
+            cleaned = strip_metadata(value, content_type)
+            with self.subTest(content_type):
+                self.assertLess(time.process_time() - began, 3)
+                self.assertIn(b"\x07" * size, cleaned)
+
     def test_tiff_pages_sharing_a_large_piece_table_are_rejected(self) -> None:
         pieces = 50_000
 

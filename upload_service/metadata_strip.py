@@ -92,10 +92,15 @@ def _orientation_tiff(orientation: int) -> bytes:
     return b"MM\x00\x2a" + struct.pack(">IHHHIHHI", 8, 1, 274, 3, 1, orientation, 0, 0)
 
 
+def _colour_profile_size(head: bytes, limit: int) -> int:
+    """색 프로필의 머리말(앞 40바이트)에 적힌 크기. 디코더가 쓰지 않는 잘못된 프로필이면 0."""
+    size = int.from_bytes(head[:4], "big")
+    return size if 128 <= size <= limit and head[36:40] == b"acsp" else 0
+
+
 def _colour_profile(profile: bytes) -> bytes:
-    """색 프로필에서 머리말에 적힌 크기까지만 남긴다. 디코더가 쓰지 않는 잘못된 프로필이면 빈 값."""
-    size = int.from_bytes(profile[:4], "big")
-    return profile[:size] if 128 <= size <= len(profile) and profile[36:40] == b"acsp" else b""
+    """색 프로필에서 머리말에 적힌 크기까지만 남긴다."""
+    return profile[:_colour_profile_size(profile[:40], len(profile))]
 
 
 def _jpeg_colour_profile(parts: list[bytes]) -> bytes:
@@ -507,6 +512,16 @@ def _tiff_private_ranges(data: bytes, order: str, offsets: list[int]) -> list[tu
     return ranges
 
 
+def _copy_ranges(data: bytes, output: bytearray, ranges: list[tuple[int, int]]) -> None:
+    """여러 조각이 같은 구간을 가리켜도 한 번씩만 복사한다."""
+    copied = 0
+    for start, end in sorted(ranges):
+        start = max(start, copied)
+        if start < end:
+            output[start:end] = data[start:end]
+            copied = end
+
+
 def _ranges_overlap(first: list[tuple[int, int]], second: list[tuple[int, int]]) -> bool:
     first, second = sorted(first), sorted(second)
     left = right = 0
@@ -534,7 +549,6 @@ def _strip_tiff(data: bytes, _orientation: int) -> bytes:
         # 크기를 파일 끝까지 부풀리면 그림 뒤의 정보가 그림 데이터로 남는다.
         if start + size > len(data):
             raise InvalidImageError("Invalid TIFF data range")
-        output[start:start + size] = data[start:start + size]
         kept.append((start, start + size))
         if len(kept) > _MAX_PIECES:
             raise InvalidImageError("Too many TIFF image pieces")
@@ -563,7 +577,7 @@ def _strip_tiff(data: bytes, _orientation: int) -> bytes:
             if size > 4:
                 value = struct.unpack_from(order + "I", data, start + 8)[0]
             if tag == 34675:
-                size = len(_colour_profile(data[value:value + size]))
+                size = _colour_profile_size(data[value:value + 40], min(size, len(data) - value))
                 if not size:
                     continue
             if size > 4:
@@ -591,6 +605,7 @@ def _strip_tiff(data: bytes, _orientation: int) -> bytes:
         offset = following
     if _ranges_overlap(kept, _tiff_private_ranges(data, order, sorted(seen))):
         raise InvalidImageError("TIFF picture overlaps private data")
+    _copy_ranges(data, output, kept)
     return bytes(output)
 
 
@@ -758,7 +773,6 @@ def _copy_heic_meta(
             index = bisect_right(pictures, (first, len(data))) - 1
             if index < 0 or last > pictures[index][1]:
                 raise InvalidImageError("HEIC picture is outside the image data")
-            output[first:last] = data[first:last]
             ready.add(item_id)
     body, end = boxes[b"pitm"]
     if end - body != (6 if data[body] == 0 else 8):
@@ -774,6 +788,7 @@ def _copy_heic_meta(
         raise InvalidImageError("Missing HEIC picture data")
     if _ranges_overlap(kept, private):
         raise InvalidImageError("HEIC picture overlaps private data")
+    _copy_ranges(data, output, kept)
 
 
 def _heic_property_size(name: bytes, payload: bytes) -> int:
