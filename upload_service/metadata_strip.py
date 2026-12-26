@@ -45,6 +45,8 @@ _HEIC_KEEP_ITEMS = frozenset({b"hvc1", b"grid", b"iden", b"iovl", b"tmap"})
 # 다른 그림으로 만드는 항목이 다시 다른 항목을 재료로 쓰는 단계. 실제 사진은 두세 단계다.
 _HEIC_MAX_DERIVATION = 8
 _HEIC_KEEP_META = frozenset({b"hdlr", b"pitm", b"iinf", b"iloc", b"iref", b"iprp", b"idat", b"dinf", b"grpl"})
+# 데이터가 이 파일 안에 있다는 표시. 다른 내용이면 외부 주소나 경로가 들어 있을 수 있다.
+_HEIC_LOCAL_DATA = struct.pack(">I4sIII4sI", 28, b"dref", 0, 1, 12, b"url ", 1)
 _HEIC_KEEP_PROPERTIES = frozenset(
     {b"hvcC", b"ispe", b"colr", b"pixi", b"irot", b"imir", b"clap", b"pasp", b"auxC", b"rloc", b"lsel",
      b"clli", b"mdcv", b"amve", b"cclv", b"lhvC", b"oinf", b"tols"}
@@ -266,6 +268,7 @@ def _tiff_private_ranges(data: bytes, order: str, offsets: list[int]) -> list[tu
     ranges: list[tuple[int, int]] = []
     # 축소본(330)은 본 그림과 색 정보 값을 함께 쓰기도 하므로 그림 태그의 값은 막지 않는다.
     pictures = set(offsets)
+    dimensions: dict[int, dict[int, int]] = {}
     waiting, seen = list(offsets), set(offsets)
     while waiting:
         offset = waiting.pop()
@@ -277,6 +280,9 @@ def _tiff_private_ranges(data: bytes, order: str, offsets: list[int]) -> list[tu
             tag, kind, amount = struct.unpack_from(order + "HHI", data, start)
             size = _TIFF_TYPE_SIZES.get(kind, 0) * amount
             value = start + 8 if size <= 4 else struct.unpack_from(order + "I", data, start + 8)[0]
+            if offset in pictures and tag in {256, 257} and kind in {3, 4}:
+                number = struct.unpack_from(order + ("H" if kind == 3 else "I"), data, start + 8)[0]
+                dimensions.setdefault(offset, {})[tag] = number
             if size > 4 and not (offset in pictures and tag in _TIFF_KEEP):
                 ranges.append((value, value + size))
                 if len(ranges) > _MAX_PIECES:
@@ -291,6 +297,11 @@ def _tiff_private_ranges(data: bytes, order: str, offsets: list[int]) -> list[tu
                 waiting.extend(children)
                 if len(seen) > len(offsets) + _TIFF_MAX_CHILD_DIRECTORIES:
                     raise InvalidImageError("Too many TIFF directories")
+    pixels = {offset: size.get(256, 0) * size.get(257, 0) for offset, size in dimensions.items()}
+    kept = max((pixels.get(offset, 0) for offset in offsets), default=0)
+    if any(size > kept for size in pixels.values()):
+        # 축소본 표시가 없어도, 버리는 쪽이 더 크면 그쪽이 본 그림이다.
+        raise InvalidImageError("TIFF picture is stored in a child directory")
     return ranges
 
 
@@ -440,6 +451,8 @@ def _copy_heic_meta(
     boxes = _copy_heic_boxes(data, output, start + 4, limit, _HEIC_KEEP_META)
     if not {b"pitm", b"iinf", b"iloc", b"iprp"} <= boxes.keys():
         raise InvalidImageError("Missing HEIC item tables")
+    if b"dinf" in boxes and data[slice(*boxes[b"dinf"])] != _HEIC_LOCAL_DATA:
+        raise InvalidImageError("Unsupported HEIC data reference")
     if b"hdlr" in boxes:
         # 처리기 종류 뒤의 이름은 만든 프로그램이 자유롭게 적는 글자다.
         body, end = boxes[b"hdlr"]

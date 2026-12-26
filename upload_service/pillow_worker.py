@@ -59,7 +59,7 @@ def main() -> int:
         print(str(exc), file=sys.stderr)
         return 2
     except Exception:
-        LOGGER.exception("Pillow thumbnail worker failed")
+        LOGGER.exception("Pillow worker failed: %s", args.operation)
         return 1
     return 0
 

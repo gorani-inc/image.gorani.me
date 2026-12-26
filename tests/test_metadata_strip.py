@@ -254,8 +254,10 @@ class MetadataStripTests(unittest.TestCase):
             if plain[start:start + 2] != struct.pack("<H", 254)
         )
 
-        def tiff(subfile_type: int, child: bool) -> bytes:
-            added = struct.pack("<HHII", 254, 4, 1, subfile_type) + entries
+        def tiff(subfile_type: int, child: bool, width: int = 48) -> bytes:
+            added = struct.pack("<HHII", 254, 4, 1, subfile_type) + entries.replace(
+                struct.pack("<HHII", 256, 4, 1, 48), struct.pack("<HHII", 256, 4, 1, width)
+            )
             if child:
                 added += struct.pack("<HHII", 330, 4, 1, offset)
             data = bytearray(plain)
@@ -264,6 +266,10 @@ class MetadataStripTests(unittest.TestCase):
 
         with self.assertRaises(InvalidImageError):
             strip_metadata(tiff(1, child=True), "image/tiff")
+        # 축소본이라는 표시가 없어도 하위 그림이 더 크면 본 그림을 잃는다.
+        smaller = tiff(0, child=True, width=24)
+        with self.assertRaisesRegex(InvalidImageError, "child directory"):
+            strip_metadata(smaller, "image/tiff")
         # 본 그림이 첫 디렉터리에 있으면 하위 축소본만 버리고 받는다.
         for data in (tiff(0, child=True), tiff(1, child=False)):
             self.assertEqual(frames(strip_metadata(data, "image/tiff")), frames(plain))
@@ -457,6 +463,16 @@ class MetadataStripTests(unittest.TestCase):
             offset = heic(0, repeated).index(b"PICTURE")
             with self.assertRaises(InvalidImageError):
                 strip_metadata(heic(offset, repeated), "image/heic")
+        # 데이터가 파일 안에 있다는 표시만 받는다. 외부 주소가 있으면 거부한다.
+        for reference, accepted in ((b"\x00\x00\x00\x01", True), (b"\x00" * 4 + SECRET, False)):
+            links = box(b"dinf", box(b"dref", b"\x00" * 7 + b"\x01" + box(b"url ", reference)))
+            data = heic(heic(0, links).index(b"PICTURE"), links)
+            with self.subTest(reference=reference):
+                if accepted:
+                    self.assertIn(links, strip_metadata(data, "image/heic"))
+                else:
+                    with self.assertRaisesRegex(InvalidImageError, "data reference"):
+                        strip_metadata(data, "image/heic")
         single = box(b"idat", SECRET)
         self.assertNotIn(SECRET, strip_metadata(heic(heic(0, single).index(b"PICTURE"), single), "image/heic"))
         # 그림이 비운 상자를 가리키면 지운 내용이 되살아나므로 거부한다.
