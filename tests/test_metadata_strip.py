@@ -144,14 +144,17 @@ class MetadataStripTests(unittest.TestCase):
                 for kind, body in chunks
             ) + plain[33:]
 
-        before = with_chunks(
-            (b"iCCP", SECRET + b"\x00\x00" + zlib.compress(profile)), (b"sPLT", SECRET + b"\x00\x08" + b"\x00" * 6)
-        )
-        after = strip_metadata(before, "image/png")
-        self.assert_clean(before, after)
-        with Image.open(io.BytesIO(after)) as image:
-            image.load()
-            self.assertEqual(image.info["icc_profile"], profile)
+        named = SECRET + b"\x00\x00" + zlib.compress(profile)
+        for payload in (named, named + SECRET):
+            before = with_chunks((b"iCCP", payload), (b"sPLT", SECRET + b"\x00\x08" + b"\x00" * 6))
+            after = strip_metadata(before, "image/png")
+            self.assert_clean(before, after)
+            with Image.open(io.BytesIO(after)) as image:
+                image.load()
+                self.assertEqual(image.info["icc_profile"], profile)
+        # 끝까지 풀리지 않는 프로필은 다른 내용일 수 있으므로 버린다.
+        for payload in (SECRET + b"\x00\x00" + SECRET, named[:-8], SECRET):
+            self.assertEqual(strip_metadata(with_chunks((b"iCCP", payload)), "image/png"), plain)
 
     def test_webp_drops_exif_and_xmp_but_keeps_orientation_and_animation(self) -> None:
         still = encode(picture(mode="RGBA"), "WEBP", lossless=True, exif=private_exif(3), xmp=SECRET)
@@ -296,6 +299,20 @@ class MetadataStripTests(unittest.TestCase):
         ) + b"\x00" * 4
         with self.assertRaisesRegex(InvalidImageError, "child directory"):
             strip_metadata(paged, "image/tiff")
+        # 크기가 다른 두 페이지가 같은 하위 그림을 가리키면, 페이지 순서와 관계없이 작은 쪽과 비교한다.
+        def page(width: int, height: int, following: int) -> bytes:
+            body = entries.replace(
+                struct.pack("<HHII", 256, 4, 1, 48), struct.pack("<HHII", 256, 4, 1, width)
+            ).replace(struct.pack("<HHII", 257, 4, 1, 32), struct.pack("<HHII", 257, 4, 1, height))
+            body += struct.pack("<HHII", 330, 4, 1, offset)
+            return struct.pack("<H", len(body) // 12) + body + struct.pack("<I", following)
+
+        for sizes in (((24, 32), (48, 99)), ((48, 99), (24, 32))):
+            first = page(*sizes[0], 0)
+            shared = bytearray(plain) + page(*sizes[0], len(plain) + len(first)) + page(*sizes[1], 0)
+            struct.pack_into("<I", shared, 4, len(plain))
+            with self.subTest(sizes=sizes), self.assertRaisesRegex(InvalidImageError, "child directory"):
+                strip_metadata(bytes(shared), "image/tiff")
         # 본 그림이 첫 디렉터리에 있으면 하위 축소본만 버리고 받는다.
         for data in (tiff(0, child=True), tiff(1, child=False)):
             self.assertEqual(frames(strip_metadata(data, "image/tiff")), frames(plain))
@@ -513,9 +530,17 @@ class MetadataStripTests(unittest.TestCase):
                     cleaned = strip_metadata(data, "image/heic")
                     self.assertNotIn(SECRET, cleaned)
                     self.assertIn(kept, cleaned)
+                    self.assertEqual(len(cleaned), len(data))
+                    # 빈 상자는 표 안이 아니라 표 바로 뒤에 온다.
+                    unknown = box(b"xprv", SECRET)
+                    table = struct.pack(">I", len(links) - len(unknown)) + links[4:].replace(unknown, b"")
+                    self.assertIn(table + box(b"free", b"\x00" * len(SECRET)), cleaned)
                 else:
                     with self.assertRaisesRegex(InvalidImageError, "item reference"):
                         strip_metadata(data, "image/heic")
+        # 처리기의 예약 칸에 적힌 내용도 지운다.
+        reserved = heic(heic(0).index(b"PICTURE")).replace(b"pict" + b"\x00" * 12, b"pict" + SECRET[:12])
+        self.assertNotIn(SECRET[:12], strip_metadata(reserved, "image/heic"))
         single = box(b"idat", SECRET)
         self.assertNotIn(SECRET, strip_metadata(heic(heic(0, single).index(b"PICTURE"), single), "image/heic"))
         # 그림이 비운 상자를 가리키면 지운 내용이 되살아나므로 거부한다.

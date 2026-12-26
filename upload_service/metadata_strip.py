@@ -17,6 +17,8 @@ _PNG_SIGNATURE = b"\x89PNG\r\n\x1a\n"
 _PNG_KEEP = frozenset(
     b"IHDR PLTE IDAT IEND tRNS gAMA cHRM sRGB cICP mDCV cLLI sBIT bKGD hIST pHYs acTL fcTL fdAT".split()
 )
+# 색 프로필의 끝을 찾으려고 푸는 최대 크기. 실제 프로필은 몇 MB를 넘지 않는다.
+_PNG_MAX_PROFILE_BYTES = 16 * 1024 * 1024
 # 크기가 정해진 블록. 더 길면 뒤에 다른 내용이 붙은 것이다.
 _PNG_SIZES = {
     b"IHDR": 13, b"IEND": 0, b"gAMA": 4, b"cHRM": 32, b"sRGB": 1, b"cICP": 4, b"mDCV": 24, b"cLLI": 8,
@@ -155,6 +157,20 @@ def _png_chunk(kind: bytes, payload: bytes) -> bytes:
     return struct.pack(">I", len(payload)) + kind + payload + struct.pack(">I", zlib.crc32(kind + payload))
 
 
+def _png_colour_profile(payload: bytes) -> bytes:
+    """색 프로필은 압축된 그대로 두고, 자유롭게 적는 이름과 압축 데이터 뒤에 붙은 내용을 뺀다."""
+    _, _, profile = payload.partition(b"\x00")
+    reader = zlib.decompressobj()
+    try:
+        reader.decompress(profile[1:], _PNG_MAX_PROFILE_BYTES)
+    except zlib.error:
+        return b""
+    if profile[:1] != b"\x00" or not reader.eof:
+        # 끝까지 풀리지 않는 프로필은 색에 쓰이지 않고 다른 내용일 수 있어 버린다.
+        return b""
+    return _png_chunk(b"iCCP", b"ICC Profile\x00" + profile[:len(profile) - len(reader.unused_data)])
+
+
 def _strip_png(data: bytes, orientation: int) -> bytes:
     if data[:8] != _PNG_SIGNATURE:
         raise InvalidImageError("Invalid PNG header")
@@ -171,9 +187,7 @@ def _strip_png(data: bytes, orientation: int) -> bytes:
         if kind in _PNG_KEEP:
             output.append(data[position:end])
         elif kind == b"iCCP":
-            # 프로필 이름은 자유롭게 적는 글자라 바꾸고, 색 정보만 남긴다.
-            _, _, profile = data[position + 8:end - 4].partition(b"\x00")
-            output.append(_png_chunk(b"iCCP", b"ICC Profile\x00" + profile))
+            output.append(_png_colour_profile(data[position + 8:end - 4]))
         elif not kind[0] & 0x20:
             raise InvalidImageError("Unsupported PNG chunk")
         if kind == b"IHDR" and orientation != 1:
@@ -290,7 +304,7 @@ def _tiff_private_ranges(data: bytes, order: str, offsets: list[int]) -> list[tu
     # 축소본(330)은 본 그림과 색 정보 값을 함께 쓰기도 하므로 그림 태그의 값은 막지 않는다.
     pictures = set(offsets)
     dimensions: dict[int, dict[int, int]] = {}
-    pages = {offset: offset for offset in offsets}
+    child_pictures: dict[int, set[int]] = {}
     waiting, seen = list(offsets), set(offsets)
     while waiting:
         offset = waiting.pop()
@@ -312,18 +326,28 @@ def _tiff_private_ranges(data: bytes, order: str, offsets: list[int]) -> list[tu
             if tag in _TIFF_CHILD_DIRECTORIES and kind in {4, 13} and value + size <= len(data):
                 if amount > _TIFF_MAX_CHILD_DIRECTORIES:
                     raise InvalidImageError("Too many TIFF directories")
-                children = set(struct.unpack_from(f"{order}{amount}I", data, value)) - seen
+                children = set(struct.unpack_from(f"{order}{amount}I", data, value))
+                if tag == 330 and offset in pictures:
+                    child_pictures.setdefault(offset, set()).update(children)
+                children -= seen
                 seen |= children
                 if tag == 330 and offset in pictures:
                     pictures |= children
-                    pages.update(dict.fromkeys(children, pages[offset]))
                 waiting.extend(children)
                 if len(seen) > len(offsets) + _TIFF_MAX_CHILD_DIRECTORIES:
                     raise InvalidImageError("Too many TIFF directories")
     pixels = {offset: size.get(256, 0) * size.get(257, 0) for offset, size in dimensions.items()}
-    if any(size > pixels.get(pages[offset], 0) for offset, size in pixels.items()):
-        # 축소본 표시가 없어도, 버리는 쪽이 그 페이지의 그림보다 크면 그쪽이 본 그림이다.
-        raise InvalidImageError("TIFF picture is stored in a child directory")
+    # 작은 페이지부터 따라가면, 여러 페이지가 함께 가리키는 하위 그림은 가장 작은 페이지와 비교된다.
+    visited = set(offsets)
+    for page in sorted(offsets, key=lambda offset: pixels.get(offset, 0)):
+        waiting = [page]
+        while waiting:
+            children = child_pictures.get(waiting.pop(), set()) - visited
+            visited |= children
+            waiting.extend(children)
+            if any(pixels.get(child, 0) > pixels.get(page, 0) for child in children):
+                # 축소본 표시가 없어도, 버리는 쪽이 그 페이지의 그림보다 크면 그쪽이 본 그림이다.
+                raise InvalidImageError("TIFF picture is stored in a child directory")
     return ranges
 
 
@@ -463,15 +487,34 @@ def _copy_heic_boxes(data: bytes, output: bytearray, start: int, limit: int, kee
 
 
 def _copy_heic_links(
-    data: bytes, output: bytearray, start: int, limit: int, keep: frozenset[bytes],
-    head: int, count_size: int, number_size: int,
+    data: bytes, output: bytearray, name: bytes, body: int, limit: int, keep: frozenset[bytes]
 ) -> None:
-    """머리말(head) 뒤에 개수와 항목 번호만 든 상자를 옮긴다. 번호 뒤에 다른 내용이 붙어 있으면 거부한다."""
-    _copy_heic_boxes(data, output, start, limit, keep)
-    for kind, _, body, end in _iso_boxes(data, start, limit):
-        first = body + head + count_size
-        if kind in keep and end != first + int.from_bytes(data[body + head:first], "big") * number_size:
+    """항목 참조(iref)와 묶음(grpl)에서 아는 상자만 앞으로 모으고, 남은 자리는 표 뒤의 빈 상자로 만든다.
+
+    참조 표 안에 빈 상자를 두면 디코더가 그것도 참조로 읽으므로 표 밖으로 뺀다.
+    """
+    # 참조는 번호와 개수(2바이트), 묶음은 버전·묶음 번호·개수(12바이트) 뒤에 항목 번호가 이어진다.
+    if name == b"iref":
+        start, size = body + 4, 2 if data[body] == 0 else 4
+        head, count_size = size, 2
+    else:
+        start, size, head, count_size = body, 4, 8, 4
+    links = b""
+    for kind, _, first, last in _iso_boxes(data, start, limit):
+        if kind not in keep:
+            continue
+        numbers = first + head + count_size
+        if last != numbers + int.from_bytes(data[first + head:numbers], "big") * size:
             raise InvalidImageError("Invalid HEIC item reference")
+        links += struct.pack(">I4s", last - first + 8, kind) + data[first:last]
+    # 상자 머리말의 크기 칸은 4바이트이거나, 종류 뒤에 8바이트가 더 있다.
+    header = body - (8 if data[body - 4:body] == name else 16)
+    table = b""
+    if links:
+        table = struct.pack(">I4s", 8 + start - body + len(links), name) + data[body:start] + links
+    # 빼는 상자는 모두 8바이트 이상이라, 남은 자리에도 빈 상자의 머리말이 들어간다.
+    space = limit - header - len(table)
+    output[header:limit] = table + (struct.pack(">I4s", space, b"free") + bytes(space - 8) if space else b"")
 
 
 def _copy_heic_meta(
@@ -488,9 +531,9 @@ def _copy_heic_meta(
     if b"dinf" in boxes and data[slice(*boxes[b"dinf"])] != _HEIC_LOCAL_DATA:
         raise InvalidImageError("Unsupported HEIC data reference")
     if b"hdlr" in boxes:
-        # 처리기 종류 뒤의 이름은 만든 프로그램이 자유롭게 적는 글자다.
+        # 처리기 종류 뒤는 예약 칸과, 만든 프로그램이 자유롭게 적는 이름이다.
         body, end = boxes[b"hdlr"]
-        output[body + 24:end] = bytes(max(end - body - 24, 0))
+        output[body + 12:end] = bytes(max(end - body - 12, 0))
     for kind, _, body, end in _iso_boxes(data, *boxes[b"iprp"]):
         if kind == b"ipco":
             _copy_heic_boxes(data, output, body, end, _HEIC_KEEP_PROPERTIES)
@@ -502,11 +545,9 @@ def _copy_heic_meta(
         elif _heic_associations_end(data, body, end) != end:
             raise InvalidImageError("Invalid HEIC property table")
     if b"iref" in boxes:
-        body, end = boxes[b"iref"]
-        size = 2 if data[body] == 0 else 4
-        _copy_heic_links(data, output, body + 4, end, _HEIC_KEEP_REFERENCES, size, 2, size)
+        _copy_heic_links(data, output, b"iref", *boxes[b"iref"], _HEIC_KEEP_REFERENCES)
     if b"grpl" in boxes:
-        _copy_heic_links(data, output, *boxes[b"grpl"], _HEIC_KEEP_GROUPS, 8, 4, 4)
+        _copy_heic_links(data, output, b"grpl", *boxes[b"grpl"], _HEIC_KEEP_GROUPS)
     if b"idat" in boxes:
         body, end = boxes[b"idat"]
         output[body:end] = bytes(end - body)
