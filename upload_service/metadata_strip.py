@@ -607,7 +607,7 @@ def _heic_associations_end(data: bytes, body: int, limit: int) -> int:
     for _ in range(struct.unpack_from(">I", data, body + 4)[0]):
         position += number_size
         if position >= limit:
-            break
+            raise InvalidImageError("Truncated HEIC property table")
         position += 1 + data[position] * index_size
     return position
 

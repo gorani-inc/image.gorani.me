@@ -569,6 +569,15 @@ class MetadataStripTests(unittest.TestCase):
             with self.subTest(kind=kind), self.assertRaisesRegex(InvalidImageError, "Invalid HEIC"):
                 strip_metadata(longer(heic(picture_at + len(SECRET)), kind), "image/heic")
 
+        # 속성 개수 앞에서 잘린 표는 상자 끝과 길이가 맞아도 거부한다.
+        table = box(b"ipma", b"\x00" * 8)
+        cut = heic(picture_at + 2).replace(table, box(b"ipma", struct.pack(">IIH", 0, 1, 1)))
+        for name in (b"meta", b"iprp"):
+            at = cut.index(name) - 4
+            cut = cut[:at] + struct.pack(">I", struct.unpack_from(">I", cut, at)[0] + 2) + cut[at + 4:]
+        with self.assertRaisesRegex(InvalidImageError, "Truncated HEIC property table"):
+            strip_metadata(cut, "image/heic")
+
         body = struct.pack(">IIB", 2835, 2835, 1) + SECRET
         chunk = struct.pack(">I", len(body)) + b"pHYs" + body + struct.pack(">I", zlib.crc32(b"pHYs" + body))
         png = encode(picture(), "PNG")
