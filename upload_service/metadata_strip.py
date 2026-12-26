@@ -46,7 +46,7 @@ _TIFF_KEEP = frozenset(
      284, 290, 291, 292, 293, 296, 301, 317, 318, 319, 320, 321, 322, 323, 324, 325, 332, 334, 336, 338,
      339, 340, 341, 529, 530, 531, 532, 34675}
 )
-# 그림을 푸는 데 필요한 표식(SOF·DHT·DAC·SOS·DQT·DNL·DRI). 예약·확장 표식은 받지 않는다.
+# 그림을 푸는 데 필요한 표식(SOF·DHT·SOS·DQT·DNL·DRI). 예약·확장 표식은 받지 않는다.
 # 산술 부호화(0xC9~0xCF)는 브라우저가 표시하지 못하고, 조건 표(0xCC)에 다른 내용을 넣을 수 있어 받지 않는다.
 _JPEG_PICTURE_MARKERS = frozenset({*range(0xC0, 0xC8), 0xDA, 0xDB, 0xDC, 0xDD})
 # 안에 다시 EXIF 를 담을 수 있는 JPEG 계열 압축은 받지 않는다.
@@ -395,11 +395,11 @@ def _gif_extension(block: bytes) -> bytes:
         return b""
     name, position = payload[:11], 11
     if name == _GIF_COLOUR_PROFILE:
-        original = b""
+        parts: list[bytes] = []
         while payload[position]:
-            original += payload[position + 1:position + 1 + payload[position]]
+            parts.append(payload[position + 1:position + 1 + payload[position]])
             position += payload[position] + 1
-        profile = _colour_profile(original)
+        profile = _colour_profile(b"".join(parts))
         pieces = [profile[start:start + 255] for start in range(0, len(profile), 255)]
         blocks = b"".join(bytes((len(piece),)) + piece for piece in pieces)
         return b"\x21\xff\x0b" + name + blocks + b"\x00" if profile else b""
@@ -646,14 +646,15 @@ def _copy_heic_links(
         head, count_size = size, 2
     else:
         start, size, head, count_size = body, 4, 8, 4
-    links = b""
+    parts: list[bytes] = []
     for kind, _, first, last in _iso_boxes(data, start, limit):
         if kind not in keep:
             continue
         numbers = first + head + count_size
         if last != numbers + int.from_bytes(data[first + head:numbers], "big") * size:
             raise InvalidImageError("Invalid HEIC item reference")
-        links += struct.pack(">I4s", last - first + 8, kind) + data[first:last]
+        parts.append(struct.pack(">I4s", last - first + 8, kind) + data[first:last])
+    links = b"".join(parts)
     # 상자 머리말의 크기 칸은 4바이트이거나, 종류 뒤에 8바이트가 더 있다.
     header = body - (8 if data[body - 4:body] == name else 16)
     table = b""
@@ -687,11 +688,12 @@ def _copy_heic_meta(
             for name, box, first, last in _iso_boxes(data, body, end):
                 if last - first != _heic_property_size(name, data[first:last]):
                     raise InvalidImageError("Invalid HEIC property size")
-                if name == b"colr" and data[first:first + 4] in {b"prof", b"rICC"}:
-                    profile = _colour_profile(data[first + 4:last])
+                if name == b"colr" and data[first:first + 4] != b"nclx":
+                    known = data[first:first + 4] in {b"prof", b"rICC"}
+                    profile = _colour_profile(data[first + 4:last]) if known else b""
                     output[first + 4:last] = profile.ljust(last - first - 4, b"\x00")
                     if not profile:
-                        # 속성은 순서로 가리키므로 자리는 빈 상자로 남긴다.
+                        # 모르는 종류와 잘못된 프로필. 속성은 순서로 가리키므로 자리는 빈 상자로 남긴다.
                         output[first:first + 4] = b"\x00" * 4
                         output[box + 4:box + 8] = b"free"
         elif kind != b"ipma":

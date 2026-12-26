@@ -5,6 +5,7 @@ import shutil
 import struct
 import subprocess
 import tempfile
+import time
 import tracemalloc
 import unittest
 import zlib
@@ -351,6 +352,11 @@ class MetadataStripTests(unittest.TestCase):
         self.assertIn(with_profile(profile)[start:-len(plain) + start], kept)
         self.assertEqual(strip_metadata(with_profile(profile + SECRET), "image/gif"), kept)
         self.assertEqual(strip_metadata(with_profile(SECRET * 20), "image/gif"), strip_metadata(plain, "image/gif"))
+        # 하위 블록이 아주 많아도 이어 붙이는 시간이 제곱으로 늘지 않는다.
+        many = plain[:start] + b"\x21\xff\x0bICCRGBG1012" + b"\x01A" * 3_000_000 + b"\x00" + plain[start:]
+        began = time.process_time()
+        self.assertEqual(strip_metadata(many, "image/gif"), strip_metadata(plain, "image/gif"))
+        self.assertLess(time.process_time() - began, 10)
 
     def test_data_after_the_colour_profile_is_dropped(self) -> None:
         profile = ImageCms.ImageCmsProfile(ImageCms.createProfile("sRGB")).tobytes()
@@ -374,10 +380,12 @@ class MetadataStripTests(unittest.TestCase):
         for amount in (2, 300):
             self.assertEqual(strip_metadata(plain[:2] + part * amount + plain[2:], "image/jpeg"), strip_metadata(plain, "image/jpeg"))
         # HEIC 속성은 순서로 가리키므로, 잘못된 프로필의 자리는 빈 상자로 남긴다.
-        broken = heic(heic(0).index(b"PICTURE")).replace(box(b"udes", SECRET), box(b"colr", b"prof" + SECRET[:11]))
-        cleaned = strip_metadata(broken, "image/heic")
-        self.assertNotIn(SECRET[:11], cleaned)
-        self.assertIn(box(b"irot", b"\x01") + box(b"free", b"\x00" * len(SECRET)), cleaned)
+        for kind in (b"prof", b"xprv"):
+            broken = heic(heic(0).index(b"PICTURE")).replace(box(b"udes", SECRET), box(b"colr", kind + SECRET[:11]))
+            with self.subTest(kind=kind):
+                cleaned = strip_metadata(broken, "image/heic")
+                self.assertNotIn(SECRET[:11], cleaned)
+                self.assertIn(box(b"irot", b"\x01") + box(b"free", b"\x00" * len(SECRET)), cleaned)
         large = profile + b"\x07" * 150_000
         large = struct.pack(">I", len(large)) + large[4:]
         with Image.open(io.BytesIO(strip_metadata(encode(picture(), "JPEG", icc_profile=large), "image/jpeg"))) as image:
@@ -712,6 +720,12 @@ class MetadataStripTests(unittest.TestCase):
                 else:
                     with self.assertRaisesRegex(InvalidImageError, "item reference"):
                         strip_metadata(data, "image/heic")
+        # 참조가 아주 많아도 이어 붙이는 시간이 제곱으로 늘지 않는다.
+        links = box(b"iref", b"\x00" * 4 + box(b"cdsc", struct.pack(">HHH", 2, 1, 1)) * 1_000_000)
+        many = heic(heic(0, links).index(b"PICTURE"), links)
+        began = time.process_time()
+        self.assertIn(links, strip_metadata(many, "image/heic"))
+        self.assertLess(time.process_time() - began, 20)
         # 처리기의 예약 칸에 적힌 내용도 지운다.
         reserved = heic(heic(0).index(b"PICTURE")).replace(b"pict" + b"\x00" * 12, b"pict" + SECRET[:12])
         self.assertNotIn(SECRET[:12], strip_metadata(reserved, "image/heic"))
