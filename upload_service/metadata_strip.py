@@ -500,13 +500,17 @@ def _strip_gif(data: bytes, _orientation: int) -> bytes:
         output.append(block if kind == 0x2C else _gif_extension(block))
 
 
-def _tiff_private_ranges(data: bytes, order: str, offsets: list[int]) -> list[tuple[int, int]]:
-    """디렉터리 표와 버리는 태그의 값이 놓인 구간. 버리는 하위 디렉터리는 안의 값까지 모은다.
+def _tiff_private_ranges(
+    data: bytes, order: str, offsets: list[int]
+) -> tuple[list[tuple[int, int]], list[tuple[int, int]]]:
+    """디렉터리 표와 버리는 태그의 값이 놓인 구간, 그리고 축소본(330)의 그림 태그 값이 놓인 구간.
 
-    페이지의 그림 태그 가운데 규격에 맞지 않아 버린 것은 호출하는 쪽이 따로 모은다.
+    축소본은 본 그림과 색 정보 값을 함께 쓰기도 해서 따로 돌려준다. 남기는 태그의 값과는 겹쳐도 되지만
+    그림 데이터와는 겹치면 안 된다. 페이지의 그림 태그 가운데 규격에 맞지 않아 버린 것은 호출하는 쪽이 모은다.
     """
     ranges: list[tuple[int, int]] = []
-    # 축소본(330)은 본 그림과 색 정보 값을 함께 쓰기도 하므로 그림 태그의 값은 막지 않는다.
+    shared: list[tuple[int, int]] = []
+    pages = set(offsets)
     pictures = set(offsets)
     dimensions: dict[int, dict[int, int]] = {}
     child_pictures: dict[int, set[int]] = {}
@@ -530,9 +534,9 @@ def _tiff_private_ranges(data: bytes, order: str, offsets: list[int]) -> list[tu
             if offset in pictures and tag in {256, 257} and kind in {3, 4}:
                 number = struct.unpack_from(order + ("H" if kind == 3 else "I"), data, start + 8)[0]
                 dimensions.setdefault(offset, {})[tag] = number
-            if size > 4 and not (offset in pictures and tag in _TIFF_KEEP):
-                ranges.append((value, value + size))
-                if len(ranges) > _MAX_PIECES:
+            if size > 4 and not (offset in pages and tag in _TIFF_KEEP):
+                (shared if offset in pictures and tag in _TIFF_KEEP else ranges).append((value, value + size))
+                if len(ranges) + len(shared) > _MAX_PIECES:
                     raise InvalidImageError("Too many TIFF tags")
             if tag in _TIFF_CHILD_DIRECTORIES and kind in {4, 13} and value + size <= len(data):
                 listed += amount
@@ -560,7 +564,7 @@ def _tiff_private_ranges(data: bytes, order: str, offsets: list[int]) -> list[tu
             if any(pixels.get(child, 0) > pixels.get(page, 0) for child in children):
                 # 축소본 표시가 없어도, 버리는 쪽이 그 페이지의 그림보다 크면 그쪽이 본 그림이다.
                 raise InvalidImageError("TIFF picture is stored in a child directory")
-    return ranges
+    return ranges, shared
 
 
 def _copy_ranges(data: bytes, output: bytearray, ranges: list[tuple[int, int]]) -> None:
@@ -594,7 +598,8 @@ def _strip_tiff(data: bytes, _orientation: int) -> bytes:
     output = bytearray(len(data))
     output[:8] = data[:8]
 
-    kept: list[tuple[int, int]] = []
+    values: list[tuple[int, int]] = []
+    pieces: list[tuple[int, int]] = []
     dropped: list[tuple[int, int]] = []
 
     def drop(start: int, size: int) -> None:
@@ -603,12 +608,12 @@ def _strip_tiff(data: bytes, _orientation: int) -> bytes:
         if len(dropped) > _MAX_PIECES:
             raise InvalidImageError("Too many TIFF tags")
 
-    def keep(start: int, size: int) -> None:
+    def keep(kept: list[tuple[int, int]], start: int, size: int) -> None:
         # 크기를 파일 끝까지 부풀리면 그림 뒤의 정보가 그림 데이터로 남는다.
         if start + size > len(data):
             raise InvalidImageError("Invalid TIFF data range")
         kept.append((start, start + size))
-        if len(kept) > _MAX_PIECES:
+        if len(values) + len(pieces) > _MAX_PIECES:
             raise InvalidImageError("Too many TIFF image pieces")
 
     seen: set[int] = set()
@@ -670,7 +675,7 @@ def _strip_tiff(data: bytes, _orientation: int) -> bytes:
         for start, _, value, size in found.values():
             entry = data[start:start + 12]
             if size > 4:
-                keep(value, size)
+                keep(values, value, size)
             else:
                 # 값이 4바이트보다 짧으면 남는 자리도 비운다.
                 entry = entry[:8 + size].ljust(12, b"\x00")
@@ -687,13 +692,14 @@ def _strip_tiff(data: bytes, _orientation: int) -> bytes:
             if len(offsets) != len(sizes):
                 raise InvalidImageError("Invalid TIFF image data table")
             for start, size in zip(offsets, sizes):
-                keep(start, size)
+                keep(pieces, start, size)
         directory = struct.pack(order + "H", len(entries)) + b"".join(entries) + struct.pack(order + "I", following)
         output[offset:end + 4] = directory.ljust(end + 4 - offset, b"\x00")
         offset = following
-    if _ranges_overlap(kept, dropped + _tiff_private_ranges(data, order, sorted(seen))):
+    private, shared = _tiff_private_ranges(data, order, sorted(seen))
+    if _ranges_overlap(values + pieces, dropped + private) or _ranges_overlap(pieces, shared):
         raise InvalidImageError("TIFF picture overlaps private data")
-    _copy_ranges(data, output, kept)
+    _copy_ranges(data, output, values + pieces)
     return bytes(output)
 
 

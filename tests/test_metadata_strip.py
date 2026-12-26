@@ -593,6 +593,46 @@ class MetadataStripTests(unittest.TestCase):
         for data in (tiff(0, child=True), tiff(1, child=False)):
             self.assertEqual(frames(strip_metadata(data, "image/tiff")), frames(plain))
 
+    def test_tiff_picture_covering_values_of_a_child_picture_is_rejected(self) -> None:
+        plain = encode(picture(), "TIFF")
+        offset = struct.unpack_from("<I", plain, 4)[0]
+        count = struct.unpack_from("<H", plain, offset)[0]
+        entries = [plain[start:start + 12] for start in range(offset + 2, offset + 2 + count * 12, 12)]
+
+        def tiff(child_tag: bytes, value: bytes, start: int, size: int, *page_tags: bytes) -> bytes:
+            """그림, 태그 값, 작은 하위 그림, 페이지 순서로 놓는다. 그림 데이터의 구간은 (start, size)."""
+            body = plain + value
+            child = struct.pack("<HHIIHHII", 256, 4, 1, 8, 257, 4, 1, 8) + child_tag
+            page = [entry for entry in entries if struct.unpack_from("<H", entry)[0] not in {273, 279}]
+            page += [struct.pack("<HHII", 273, 4, 1, start), struct.pack("<HHII", 279, 4, 1, size), *page_tags]
+            page.append(struct.pack("<HHII", 330, 4, 1, len(body)))
+            page.sort(key=lambda entry: struct.unpack_from("<H", entry)[0])
+            body += struct.pack("<H", len(child) // 12) + child + b"\x00" * 4
+            return (
+                body[:4] + struct.pack("<I", len(body)) + body[8:]
+                + struct.pack("<H", len(page)) + b"".join(page) + b"\x00" * 4
+            )
+
+        strips = {struct.unpack_from("<H", entry)[0]: struct.unpack_from("<I", entry, 8)[0] for entry in entries}
+        start, size = strips[273], strips[279]
+        for tag, kind, amount, value in (
+            (282, 2, len(SECRET), SECRET), (258, 3, 8, SECRET.ljust(16, b"\x00")), (34675, 7, len(SECRET), SECRET),
+            (320, 3, 8, SECRET.ljust(16, b"\x00")), (270, 2, len(SECRET), SECRET),
+        ):
+            child = struct.pack("<HHII", tag, kind, amount, len(plain))
+            with self.subTest(tag=tag):
+                cleaned = strip_metadata(tiff(child, value, start, size), "image/tiff")
+                self.assertNotIn(SECRET, cleaned)
+                self.assertEqual(frames(cleaned), frames(plain))
+                with self.assertRaisesRegex(InvalidImageError, "overlaps"):
+                    strip_metadata(tiff(child, value, start, len(plain) + len(value) - start), "image/tiff")
+        # 색 정보 값을 본 그림과 함께 쓰는 하위 그림은 받는다.
+        points = struct.pack("<12I", *(1, 3) * 6)
+        shared = struct.pack("<HHII", 319, 5, 6, len(plain))
+        cleaned = strip_metadata(tiff(shared, points, start, size, shared), "image/tiff")
+        self.assertIn(points, cleaned)
+        self.assertEqual(frames(cleaned), frames(plain))
+
     def test_tiff_with_unreadable_image_tags_is_rejected(self) -> None:
         plain = encode(picture(), "TIFF")
         offset = struct.unpack_from("<I", plain, 4)[0]
