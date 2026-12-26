@@ -182,6 +182,10 @@ class MetadataStripTests(unittest.TestCase):
         ):
             self.assertEqual(strip_metadata(data, "image/png"), data)
             self.assertEqual(len(frames(data)), 2 if b"acTL" in data else 1)
+        for place in ((9, 6, 0, 0), (10, 5, 0, 0), (9, 5, 1, 0), (9, 5, 0, 1)):
+            outside = moving(stream).replace(struct.pack(">I", 1) + control, struct.pack(">5I", 1, *place) + control[16:])
+            with self.subTest(place=place), self.assertRaisesRegex(InvalidImageError, "outside the image"):
+                strip_metadata(outside, "image/png")
         for name, data in {
             "same chunk": png((b"IDAT", stream + SECRET)),
             "next chunk": png((b"IDAT", stream), (b"IDAT", SECRET)),

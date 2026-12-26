@@ -3,6 +3,9 @@
 다시 압축하지 않고 컨테이너 구조만 고쳐 화질과 색(ICC)을 그대로 둔다. 남길 것을 정해 두고 나머지를
 버리므로, 모르는 블록에 든 정보도 남지 않는다. 구조를 끝까지 읽지 못하면 원본을 저장하지 않도록
 InvalidImageError 를 낸다. 화면에 필요한 회전 값은 호출하는 쪽이 넘겨 다시 넣는다.
+
+기기와 편집기가 넣는 정보를 빼는 것이 목적이다. 압축된 그림 데이터 안에 일부러 숨긴 내용은 PNG 만
+확인한다. 다른 형식은 그림을 전부 풀어야 압축의 끝을 알 수 있어 그대로 옮긴다.
 """
 
 from __future__ import annotations
@@ -225,7 +228,11 @@ def _strip_png(data: bytes, orientation: int) -> bytes:
         elif not kind[0] & 0x20:
             raise InvalidImageError("Unsupported PNG chunk")
         if kind == b"fcTL":
-            pictures.append((*struct.unpack_from(">II", data, position + 12), []))
+            width, height, left, top = struct.unpack_from(">4I", data, position + 12)
+            if left + width > pictures[0][0] or top + height > pictures[0][1]:
+                # 프레임을 크게 적으면 아래의 크기 확인이 소용없어진다.
+                raise InvalidImageError("PNG frame is outside the image")
+            pictures.append((width, height, []))
         elif kind in {b"IDAT", b"fdAT"}:
             # fdAT 는 앞 4바이트가 순서 번호다.
             pictures[-1][2].append(data[position + (8 if kind == b"IDAT" else 12):end - 4])
