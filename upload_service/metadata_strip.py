@@ -138,6 +138,8 @@ def _strip_jpeg(data: bytes, orientation: int) -> bytes:
         end = position + length
         if length < 2 or end > len(data):
             raise InvalidImageError("Truncated JPEG segment")
+        if len(body) + len(profile) > _MAX_PIECES:
+            raise InvalidImageError("Too many JPEG segments")
         payload = data[position + 2:end]
         segment = bytes((0xFF, marker)) + data[position:end]
         position = end
@@ -252,15 +254,17 @@ def _check_png_pixels(pieces: list[bytes], limit: int) -> None:
     """그림 데이터의 압축이 끝난 뒤나 그림 크기를 넘는 자리에 다른 내용이 있으면 거부한다."""
     reader = zlib.decompressobj()
     total = 0
-    for piece in pieces:
-        while piece:
+    # 읽지 않은 입력은 매번 복사되므로 입력도 나눠 넣는다.
+    parts = (piece[start:start + 65536] for piece in pieces for start in range(0, len(piece), 65536))
+    for part in parts:
+        while part:
             try:
-                total += len(reader.decompress(piece, 65536))
+                total += len(reader.decompress(part, 65536))
             except zlib.error as exc:
                 raise InvalidImageError("Invalid PNG image data") from exc
             if reader.unused_data or total > limit:
                 raise InvalidImageError("Unexpected data after PNG image")
-            piece = reader.unconsumed_tail
+            part = reader.unconsumed_tail
 
 
 def _strip_png(data: bytes, orientation: int) -> bytes:
@@ -281,6 +285,8 @@ def _strip_png(data: bytes, orientation: int) -> bytes:
         kind = data[position + 4:position + 8]
         if end > len(data):
             raise InvalidImageError("Truncated PNG chunk")
+        if len(output) > _MAX_PIECES:
+            raise InvalidImageError("Too many PNG chunks")
         if length != _PNG_SIZES.get(kind, length):
             raise InvalidImageError("Invalid PNG chunk size")
         limit = _png_size_limit(kind, header, colours)
@@ -317,7 +323,11 @@ def _strip_png(data: bytes, orientation: int) -> bytes:
 
 
 def _riff_chunks(data: bytes, position: int, limit: int):
+    count = 0
     while position < limit:
+        count += 1
+        if count > _MAX_PIECES:
+            raise InvalidImageError("Too many WebP chunks")
         size = struct.unpack_from("<I", data, position + 4)[0]
         end = position + 8 + size
         if end > limit:
@@ -395,11 +405,11 @@ def _gif_extension(block: bytes) -> bytes:
         return b""
     name, position = payload[:11], 11
     if name == _GIF_COLOUR_PROFILE:
-        parts: list[bytes] = []
+        original = bytearray()
         while payload[position]:
-            parts.append(payload[position + 1:position + 1 + payload[position]])
+            original += payload[position + 1:position + 1 + payload[position]]
             position += payload[position] + 1
-        profile = _colour_profile(b"".join(parts))
+        profile = _colour_profile(bytes(original))
         pieces = [profile[start:start + 255] for start in range(0, len(profile), 255)]
         blocks = b"".join(bytes((len(piece),)) + piece for piece in pieces)
         return b"\x21\xff\x0b" + name + blocks + b"\x00" if profile else b""
@@ -436,6 +446,8 @@ def _strip_gif(data: bytes, _orientation: int) -> bytes:
             raise InvalidImageError("Invalid GIF block")
         if position > len(data):
             raise InvalidImageError("Truncated GIF block")
+        if len(output) > _MAX_PIECES:
+            raise InvalidImageError("Too many GIF blocks")
         block = data[start:position]
         output.append(block if kind == 0x2C else _gif_extension(block))
 
@@ -646,15 +658,14 @@ def _copy_heic_links(
         head, count_size = size, 2
     else:
         start, size, head, count_size = body, 4, 8, 4
-    parts: list[bytes] = []
+    links = bytearray()
     for kind, _, first, last in _iso_boxes(data, start, limit):
         if kind not in keep:
             continue
         numbers = first + head + count_size
         if last != numbers + int.from_bytes(data[first + head:numbers], "big") * size:
             raise InvalidImageError("Invalid HEIC item reference")
-        parts.append(struct.pack(">I4s", last - first + 8, kind) + data[first:last])
-    links = b"".join(parts)
+        links += struct.pack(">I4s", last - first + 8, kind) + data[first:last]
     # 상자 머리말의 크기 칸은 4바이트이거나, 종류 뒤에 8바이트가 더 있다.
     header = body - (8 if data[body - 4:body] == name else 16)
     table = b""
@@ -691,10 +702,11 @@ def _copy_heic_meta(
                 if name == b"colr" and data[first:first + 4] != b"nclx":
                     known = data[first:first + 4] in {b"prof", b"rICC"}
                     profile = _colour_profile(data[first + 4:last]) if known else b""
-                    output[first + 4:last] = profile.ljust(last - first - 4, b"\x00")
-                    if not profile:
+                    if profile:
+                        output[first + 4:last] = profile.ljust(last - first - 4, b"\x00")
+                    else:
                         # 모르는 종류와 잘못된 프로필. 속성은 순서로 가리키므로 자리는 빈 상자로 남긴다.
-                        output[first:first + 4] = b"\x00" * 4
+                        output[first:last] = bytes(last - first)
                         output[box + 4:box + 8] = b"free"
         elif kind != b"ipma":
             raise InvalidImageError("Unsupported HEIC property box")

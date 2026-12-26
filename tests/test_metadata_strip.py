@@ -291,6 +291,36 @@ class MetadataStripTests(unittest.TestCase):
                         with self.assertRaisesRegex(InvalidImageError, "HEIC property size"):
                             strip_metadata(data, "image/heic")
 
+    def test_files_split_into_many_pieces_do_not_use_much_memory(self) -> None:
+        amount = 600_000
+        jpeg, png, gif = (encode(picture((8, 8)).convert(mode), kind) for mode, kind in (("RGB", "JPEG"), ("RGB", "PNG"), ("P", "GIF")))
+        webp = encode(picture((8, 8)), "WEBP", lossless=True)
+        webp = webp[:12] + (b"ANMF\x10\x00\x00\x00" + b"\x00" * 16) * amount + webp[12:]
+        colours = 13 + (3 << ((gif[10] & 7) + 1))
+        links = box(b"iref", b"\x00" * 4 + box(b"cdsc", struct.pack(">HHH", 2, 1, 1)) * amount)
+        empty = struct.pack(">I", 0) + b"IDAT" + struct.pack(">I", zlib.crc32(b"IDAT"))
+        for name, content_type, data, accepted in (
+            ("jpeg", "image/jpeg", jpeg[:2] + b"\xff\xdd\x00\x04\x00\x00" * amount + jpeg[2:], False),
+            ("png", "image/png", png[:33] + empty * amount + png[33:], False),
+            ("webp", "image/webp", webp[:4] + struct.pack("<I", len(webp) - 8) + webp[8:], False),
+            ("gif", "image/gif", gif[:colours] + b"\x21\xf9\x04\x00\x00\x00\x00\x00" * amount + gif[colours:], False),
+            ("gif profile", "image/gif",
+             gif[:colours] + b"\x21\xff\x0bICCRGBG1012" + b"\x02AB" * amount + b"\x00" + gif[colours:], True),
+            ("heic", "image/heic", heic(heic(0, links).index(b"PICTURE"), links), True),
+        ):
+            tracemalloc.start()
+            try:
+                if accepted:
+                    strip_metadata(data, content_type)
+                else:
+                    with self.assertRaisesRegex(InvalidImageError, "Too many"):
+                        strip_metadata(data, content_type)
+                peak = tracemalloc.get_traced_memory()[1]
+            finally:
+                tracemalloc.stop()
+            with self.subTest(name):
+                self.assertLess(peak, len(data) * 4 + 20_000_000)
+
     def test_webp_drops_exif_and_xmp_but_keeps_orientation_and_animation(self) -> None:
         still = encode(picture(mode="RGBA"), "WEBP", lossless=True, exif=private_exif(3), xmp=SECRET)
         self.assert_clean(still, strip_metadata(still, "image/webp", 3), 3)
@@ -386,6 +416,10 @@ class MetadataStripTests(unittest.TestCase):
                 cleaned = strip_metadata(broken, "image/heic")
                 self.assertNotIn(SECRET[:11], cleaned)
                 self.assertIn(box(b"irot", b"\x01") + box(b"free", b"\x00" * len(SECRET)), cleaned)
+        # 종류를 적을 자리도 없는 짧은 상자는 다음 상자를 건드리지 않고 비운다.
+        short = box(b"colr", b"ab") + box(b"free", b"\x00" * 5)
+        cleaned = strip_metadata(heic(heic(0).index(b"PICTURE")).replace(box(b"udes", SECRET), short), "image/heic")
+        self.assertIn(box(b"free", b"\x00" * 2) + box(b"free", b"\x00" * 5), cleaned)
         large = profile + b"\x07" * 150_000
         large = struct.pack(">I", len(large)) + large[4:]
         with Image.open(io.BytesIO(strip_metadata(encode(picture(), "JPEG", icc_profile=large), "image/jpeg"))) as image:
