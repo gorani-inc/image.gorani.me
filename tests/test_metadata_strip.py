@@ -134,6 +134,25 @@ class MetadataStripTests(unittest.TestCase):
         before = before[:33] + chunk + before[33:] + SECRET
         self.assert_clean(before, strip_metadata(before, "image/png", 8), 8)
 
+    def test_png_drops_profile_and_palette_names_but_keeps_the_profile(self) -> None:
+        profile = ImageCms.ImageCmsProfile(ImageCms.createProfile("sRGB")).tobytes()
+        plain = encode(picture(), "PNG")
+
+        def with_chunks(*chunks: tuple[bytes, bytes]) -> bytes:
+            return plain[:33] + b"".join(
+                struct.pack(">I", len(body)) + kind + body + struct.pack(">I", zlib.crc32(kind + body))
+                for kind, body in chunks
+            ) + plain[33:]
+
+        before = with_chunks(
+            (b"iCCP", SECRET + b"\x00\x00" + zlib.compress(profile)), (b"sPLT", SECRET + b"\x00\x08" + b"\x00" * 6)
+        )
+        after = strip_metadata(before, "image/png")
+        self.assert_clean(before, after)
+        with Image.open(io.BytesIO(after)) as image:
+            image.load()
+            self.assertEqual(image.info["icc_profile"], profile)
+
     def test_webp_drops_exif_and_xmp_but_keeps_orientation_and_animation(self) -> None:
         still = encode(picture(mode="RGBA"), "WEBP", lossless=True, exif=private_exif(3), xmp=SECRET)
         self.assert_clean(still, strip_metadata(still, "image/webp", 3), 3)
@@ -270,6 +289,13 @@ class MetadataStripTests(unittest.TestCase):
         smaller = tiff(0, child=True, width=24)
         with self.assertRaisesRegex(InvalidImageError, "child directory"):
             strip_metadata(smaller, "image/tiff")
+        # 뒤에 더 큰 페이지가 있어도, 하위 그림은 그것이 속한 페이지와 비교한다.
+        larger = len(smaller)
+        paged = smaller[:-4] + struct.pack("<I", larger) + struct.pack("<H", len(entries) // 12) + entries.replace(
+            struct.pack("<HHII", 257, 4, 1, 32), struct.pack("<HHII", 257, 4, 1, 99)
+        ) + b"\x00" * 4
+        with self.assertRaisesRegex(InvalidImageError, "child directory"):
+            strip_metadata(paged, "image/tiff")
         # 본 그림이 첫 디렉터리에 있으면 하위 축소본만 버리고 받는다.
         for data in (tiff(0, child=True), tiff(1, child=False)):
             self.assertEqual(frames(strip_metadata(data, "image/tiff")), frames(plain))
@@ -472,6 +498,23 @@ class MetadataStripTests(unittest.TestCase):
                     self.assertIn(links, strip_metadata(data, "image/heic"))
                 else:
                     with self.assertRaisesRegex(InvalidImageError, "data reference"):
+                        strip_metadata(data, "image/heic")
+        # 그림 사이의 관계는 아는 종류의 항목 번호만 남긴다.
+        group = struct.pack(">IIII", 0, 9, 1, 1)
+        for name, links, kept in (
+            ("reference", box(b"iref", b"\x00" * 4 + box(b"cdsc", struct.pack(">HHH", 2, 1, 1)) + box(b"xprv", SECRET)), b"cdsc"),
+            ("group", box(b"grpl", box(b"altr", group) + box(b"xprv", SECRET)), b"altr"),
+            ("long reference", box(b"iref", b"\x00" * 4 + box(b"cdsc", struct.pack(">HHH", 2, 1, 1) + SECRET)), None),
+            ("long group", box(b"grpl", box(b"altr", group + SECRET)), None),
+        ):
+            data = heic(heic(0, links).index(b"PICTURE"), links)
+            with self.subTest(name):
+                if kept:
+                    cleaned = strip_metadata(data, "image/heic")
+                    self.assertNotIn(SECRET, cleaned)
+                    self.assertIn(kept, cleaned)
+                else:
+                    with self.assertRaisesRegex(InvalidImageError, "item reference"):
                         strip_metadata(data, "image/heic")
         single = box(b"idat", SECRET)
         self.assertNotIn(SECRET, strip_metadata(heic(heic(0, single).index(b"PICTURE"), single), "image/heic"))
