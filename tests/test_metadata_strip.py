@@ -593,6 +593,98 @@ class MetadataStripTests(unittest.TestCase):
         for data in (tiff(0, child=True), tiff(1, child=False)):
             self.assertEqual(frames(strip_metadata(data, "image/tiff")), frames(plain))
 
+    def test_tiff_picture_covering_values_of_a_child_picture_is_rejected(self) -> None:
+        plain = encode(picture(), "TIFF")
+        offset = struct.unpack_from("<I", plain, 4)[0]
+        count = struct.unpack_from("<H", plain, offset)[0]
+        entries = [plain[start:start + 12] for start in range(offset + 2, offset + 2 + count * 12, 12)]
+
+        def tiff(
+            child_tag: bytes, value: bytes, start: int, size: int, *page_tags: bytes, parent: int = 0, width: int = 8, nested: bool = False
+        ) -> bytes:
+            """그림, 태그 값, 작은 하위 그림, 페이지 순서로 놓는다. 그림 데이터의 구간은 (start, size).
+
+            parent 가 있으면 페이지는 그 태그로 빈 디렉터리를 가리키고, 하위 그림은 그 디렉터리의 다음에 이어진다.
+            nested 면 다음에 이어지는 대신 그 디렉터리의 330번 태그가 하위 그림을 가리킨다.
+            """
+            body = plain + value
+            child = struct.pack("<HHIIHHII", 256, 4, 1, width, 257, 4, 1, 99 if width > 48 else 8) + child_tag
+            page = [entry for entry in entries if struct.unpack_from("<H", entry)[0] not in {273, 279}]
+            page += [struct.pack("<HHII", 273, 4, 1, start), struct.pack("<HHII", 279, 4, 1, size), *page_tags]
+            page.append(struct.pack("<HHII", parent or 330, 4, 1, len(body)))
+            if parent:
+                following = len(body) + 18
+                body += struct.pack("<HHHII", 1, 330 if nested else 256, 4, 1, following if nested else 1)
+                body += struct.pack("<I", 0 if nested else following)
+            page.sort(key=lambda entry: struct.unpack_from("<H", entry)[0])
+            body += struct.pack("<H", len(child) // 12) + child + b"\x00" * 4
+            return (
+                body[:4] + struct.pack("<I", len(body)) + body[8:]
+                + struct.pack("<H", len(page)) + b"".join(page) + b"\x00" * 4
+            )
+
+        strips = {struct.unpack_from("<H", entry)[0]: struct.unpack_from("<I", entry, 8)[0] for entry in entries}
+        start, size = strips[273], strips[279]
+        for tag, kind, amount, value in (
+            (282, 2, len(SECRET), SECRET), (258, 3, 8, SECRET.ljust(16, b"\x00")), (34675, 7, len(SECRET), SECRET),
+            (320, 3, 8, SECRET.ljust(16, b"\x00")), (270, 2, len(SECRET), SECRET),
+        ):
+            child = struct.pack("<HHII", tag, kind, amount, len(plain))
+            with self.subTest(tag=tag):
+                cleaned = strip_metadata(tiff(child, value, start, size), "image/tiff")
+                self.assertNotIn(SECRET, cleaned)
+                self.assertEqual(frames(cleaned), frames(plain))
+                with self.assertRaisesRegex(InvalidImageError, "overlaps"):
+                    strip_metadata(tiff(child, value, start, len(plain) + len(value) - start), "image/tiff")
+            # 하위 디렉터리의 다음에 이어진 디렉터리와, 두 단계 아래의 그림.
+            for parent, nested in ((330, False), (34665, False), (330, True)):
+                options = {"parent": parent, "nested": nested}
+                with self.subTest(tag=tag, **options):
+                    cleaned = strip_metadata(tiff(child, value, start, size, **options), "image/tiff")
+                    self.assertNotIn(SECRET, cleaned)
+                    with self.assertRaisesRegex(InvalidImageError, "overlaps"):
+                        strip_metadata(
+                            tiff(child, value, start, len(plain) + len(value) - start, **options), "image/tiff"
+                        )
+        with self.assertRaisesRegex(InvalidImageError, "child directory"):
+            strip_metadata(tiff(b"", b"", start, size, parent=330, width=99), "image/tiff")
+        # 색 정보 값을 본 그림과 함께 쓰는 하위 그림은 받는다.
+        points = struct.pack("<12I", *(1, 3) * 6)
+        shared = struct.pack("<HHII", 319, 5, 6, len(plain))
+        for options in ({}, {"parent": 330}, {"parent": 330, "nested": True}):
+            with self.subTest(options):
+                cleaned = strip_metadata(tiff(shared, points, start, size, shared, **options), "image/tiff")
+                self.assertIn(points, cleaned)
+                self.assertEqual(frames(cleaned), frames(plain))
+
+    def test_tiff_directory_used_as_picture_and_as_information_is_rejected(self) -> None:
+        plain = encode(picture(), "TIFF")
+        offset = struct.unpack_from("<I", plain, 4)[0]
+        count = struct.unpack_from("<H", plain, offset)[0]
+        entries = plain[offset + 2:offset + 2 + count * 12]
+
+        def tiff(picture_next: bool, information_next: bool) -> bytes:
+            """330번 태그의 A 와 EXIF 태그의 B 가, 다음 위치로 본 그림보다 큰 C 에 이어진다."""
+            first = len(plain)
+            second, large = first + 18, first + 36
+            body = plain[:4] + struct.pack("<I", first + 66) + plain[8:]
+            for linked in (picture_next, information_next):
+                body += struct.pack("<HHHII", 1, 256, 4, 1, 1) + struct.pack("<I", large if linked else 0)
+            body += struct.pack("<HHHIIHHII", 2, 256, 4, 1, 999, 257, 4, 1, 999) + b"\x00" * 4
+            tags = struct.pack("<HHII", 330, 4, 1, first) + struct.pack("<HHII", 34665, 4, 1, second)
+            return body + struct.pack("<H", count + 2) + entries + tags + b"\x00" * 4
+
+        self.assertEqual(frames(strip_metadata(tiff(False, True), "image/tiff")), frames(plain))
+        with self.assertRaisesRegex(InvalidImageError, "child directory"):
+            strip_metadata(tiff(True, False), "image/tiff")
+        with self.assertRaisesRegex(InvalidImageError, "two ways"):
+            strip_metadata(tiff(True, True), "image/tiff")
+        # 가리키는 태그의 순서를 바꿔도 같다.
+        data = tiff(True, True)
+        swapped = data[:-28] + data[-16:-4] + data[-28:-16] + data[-4:]
+        with self.assertRaisesRegex(InvalidImageError, "two ways"):
+            strip_metadata(swapped, "image/tiff")
+
     def test_tiff_with_unreadable_image_tags_is_rejected(self) -> None:
         plain = encode(picture(), "TIFF")
         offset = struct.unpack_from("<I", plain, 4)[0]
