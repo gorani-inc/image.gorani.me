@@ -707,6 +707,54 @@ class MetadataStripTests(unittest.TestCase):
                 self.assertLess(time.process_time() - began, 3)
                 self.assertIn(b"\x07" * size, cleaned)
 
+    def test_heic_repeated_items_and_file_types_are_rejected(self) -> None:
+        plain = heic(heic(0).index(b"PICTURE"))
+        # EXIF 항목이 그림과 같은 번호를 쓰면 EXIF 도 그림으로 보인다.
+        exif = plain.index(b"Exif" + SECRET) - 4
+        self.assertEqual(plain[exif:exif + 2], b"\x00\x02")
+        same = plain[:exif] + b"\x00\x01" + plain[exif + 2:]
+        with self.assertRaisesRegex(InvalidImageError, "Repeated HEIC item"):
+            strip_metadata(same, "image/heic")
+        # 데이터 위치 표에서만 번호가 되풀이된 경우.
+        entry = struct.pack(">HHHII", 2, 0, 1, plain.index(b"PICTURE") + 7, len(SECRET))
+        self.assertEqual(plain.count(entry), 1)
+        with self.assertRaisesRegex(InvalidImageError, "Repeated HEIC item location"):
+            strip_metadata(plain.replace(entry, b"\x00\x01" + entry[2:]), "image/heic")
+        with self.assertRaises(InvalidImageError):
+            strip_metadata(plain + box(b"ftyp", b"heic\x00\x00\x00\x00" + SECRET), "image/heic")
+
+        def typed(payload: bytes) -> bytes:
+            size = len(box(b"ftyp", payload))
+            return box(b"ftyp", payload) + heic(size + heic(0).index(b"PICTURE") - 16)[16:]
+
+        cleaned = strip_metadata(typed(b"heicSECRmif1SECRMiHE"), "image/heic")
+        self.assertEqual(cleaned[:28], box(b"ftyp", b"heic\x00\x00\x00\x00mif1heicMiHE"))
+        for payload in (b"heic", b"heic\x00\x00\x00\x00mi", b"SECR\x00\x00\x00\x00heic"):
+            with self.subTest(payload), self.assertRaisesRegex(InvalidImageError, "file type"):
+                strip_metadata(typed(payload), "image/heic")
+
+    def test_png_animation_with_many_large_frames_is_rejected(self) -> None:
+        def chunk(kind: bytes, payload: bytes) -> bytes:
+            return struct.pack(">I", len(payload)) + kind + payload + struct.pack(">I", zlib.crc32(kind + payload))
+
+        side = 5_000
+        pixels = zlib.compress(bytes((side * 4 + 1) * side))
+        header = chunk(b"IHDR", struct.pack(">IIBBBBB", side, side, 8, 6, 0, 0, 0))
+
+        def animation(frames: int) -> bytes:
+            body, number = chunk(b"IDAT", pixels), 0
+            for _ in range(frames):
+                body += chunk(b"fcTL", struct.pack(">IIIIIHHBB", number, side, side, 0, 0, 1, 10, 0, 0))
+                body += chunk(b"fdAT", struct.pack(">I", number + 1) + pixels)
+                number += 2
+            return b"\x89PNG\r\n\x1a\n" + header + chunk(b"acTL", struct.pack(">II", frames, 0)) + body + chunk(b"IEND", b"")
+
+        self.assertTrue(strip_metadata(animation(2), "image/png"))
+        began = time.process_time()
+        with self.assertRaisesRegex(InvalidImageError, "too large"):
+            strip_metadata(animation(60), "image/png")
+        self.assertLess(time.process_time() - began, 1)
+
     def test_overlapping_tiff_directories_are_rejected(self) -> None:
         plain = encode(picture(), "TIFF")
         offset = struct.unpack_from("<I", plain, 4)[0]

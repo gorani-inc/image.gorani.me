@@ -60,6 +60,12 @@ _MAX_PIECES = 200_000
 # 버리는 하위 디렉터리: 축소본·EXIF·GPS·상호 운용 정보.
 _TIFF_CHILD_DIRECTORIES = frozenset({330, 34665, 34853, 40965})
 _TIFF_MAX_CHILD_DIRECTORIES = 100
+# 애니메이션 PNG 의 모든 프레임을 푼 크기의 합. 확인하는 데 1~2초가 걸리는 양이다.
+_PNG_MAX_PIXEL_BYTES = 4_000_000_000
+_HEIC_BRANDS = frozenset(
+    {b"heic", b"heix", b"heim", b"heis", b"hevc", b"hevx", b"hevm", b"hevs", b"mif1", b"mif2", b"msf1", b"miaf",
+     b"MiHB", b"MiHA", b"MiHE", b"MiPr", b"tmap"}
+)
 # 화면에 보이는 그림과 그 구성·보조 그림(투명도·깊이·밝기). 나머지 항목은 비운다.
 _HEIC_KEEP_ITEMS = frozenset({b"hvc1", b"grid", b"iden", b"iovl", b"tmap"})
 # 다른 그림으로 만드는 항목이 다시 다른 항목을 재료로 쓰는 단계. 실제 사진은 두세 단계다.
@@ -326,8 +332,11 @@ def _strip_png(data: bytes, orientation: int) -> bytes:
         if kind == b"IHDR" and orientation != 1:
             output.append(_png_chunk(b"eXIf", _orientation_tiff(orientation)))
         if kind == b"IEND":
-            for width, height, pieces in pictures:
-                _check_png_pixels(pieces, _png_pixel_bytes(header, width, height))
+            limits = [_png_pixel_bytes(header, width, height) if pieces else 0 for width, height, pieces in pictures]
+            if sum(limits) > _PNG_MAX_PIXEL_BYTES:
+                raise InvalidImageError("PNG animation is too large")
+            for (_, _, pieces), limit in zip(pictures, limits):
+                _check_png_pixels(pieces, limit)
             return b"".join(output)
         position = end
 
@@ -642,19 +651,21 @@ def _strip_heic(data: bytes, _orientation: int) -> bytes:
     """빈 파일에 그림 항목만 같은 위치로 옮긴다. 회전은 그림 속성(irot)이라 그대로 남는다."""
     output = bytearray(len(data))
     meta: tuple[int, int] | None = None
+    has_type = False
     pictures: list[tuple[int, int]] = []
     for kind, start, body, end in _iso_boxes(data, 0, len(data)):
         output[start:body] = data[start:body]
-        if kind == b"ftyp":
-            output[body:end] = data[body:end]
+        if kind == b"ftyp" and not has_type:
+            has_type = True
+            output[body:end] = _heic_file_type(data[body:end])
         elif kind == b"meta" and meta is None:
             meta = (body, end)
         elif kind == b"mdat":
             pictures.append((body, end))
             if len(pictures) > _MAX_PIECES:
                 raise InvalidImageError("Too many HEIC data boxes")
-        elif kind in {b"meta", b"moov", b"moof"}:
-            # 연속 촬영·동영상은 비우면 재생되지 않으므로 받지 않는다.
+        elif kind in {b"ftyp", b"meta", b"moov", b"moof"}:
+            # 되풀이된 상자에는 다른 내용을 넣을 수 있다. 연속 촬영·동영상은 비우면 재생되지 않으므로 받지 않는다.
             raise InvalidImageError("Unsupported HEIC structure")
         else:
             # 제조사 전용 상자는 같은 크기의 빈 상자로 바꾼다.
@@ -663,6 +674,15 @@ def _strip_heic(data: bytes, _orientation: int) -> bytes:
         raise InvalidImageError("Missing HEIC metadata box")
     _copy_heic_meta(data, output, *meta, pictures)
     return bytes(output)
+
+
+def _heic_file_type(payload: bytes) -> bytes:
+    """형식 표시에서 아는 브랜드만 남긴다. 버전은 비우고, 모르는 브랜드는 대표 브랜드로 바꾼다."""
+    major = payload[:4]
+    if len(payload) < 8 or len(payload) % 4 or major not in _HEIC_BRANDS:
+        raise InvalidImageError("Unsupported HEIC file type")
+    brands = (payload[start:start + 4] for start in range(8, len(payload), 4))
+    return major + bytes(4) + b"".join(brand if brand in _HEIC_BRANDS else major for brand in brands)
 
 
 def _copy_heic_boxes(data: bytes, output: bytearray, start: int, limit: int, keep: frozenset[bytes]) -> dict:
@@ -759,6 +779,7 @@ def _copy_heic_meta(
         pictures = sorted([*pictures, (body, end)])
 
     body, end = boxes[b"iinf"]
+    items: set[int] = set()
     visible: set[int] = set()
     ready: set[int] = set()
     coded: set[int] = set()
@@ -768,10 +789,14 @@ def _copy_heic_meta(
         wide = data[entry] == 3
         item_id = struct.unpack_from(">I" if wide else ">H", data, entry + 4)[0]
         named = entry + (14 if wide else 12)
+        if item_id in items:
+            # 같은 번호의 EXIF 항목까지 그림으로 보고 남기게 된다.
+            raise InvalidImageError("Repeated HEIC item")
+        items.add(item_id)
+        if len(items) > _MAX_PIECES:
+            raise InvalidImageError("Too many HEIC items")
         if data[named - 4:named] in _HEIC_KEEP_ITEMS:
             visible.add(item_id)
-            if len(visible) > _MAX_PIECES:
-                raise InvalidImageError("Too many HEIC items")
             if data[named - 4:named] == b"hvc1":
                 coded.add(item_id)
             elif data[named - 4:named] == b"iden":
@@ -882,8 +907,14 @@ def _heic_extents(data: bytes, boxes: dict[bytes, tuple[int, int]]):
         position += size
         return value
 
+    located: set[int] = set()
     for _ in range(number(4 if version == 2 else 2)):
         item_id = number(4 if version == 2 else 2)
+        if item_id in located:
+            raise InvalidImageError("Repeated HEIC item location")
+        located.add(item_id)
+        if len(located) > _MAX_PIECES:
+            raise InvalidImageError("Too many HEIC items")
         method = number(2) & 15 if version else 0
         number(2)
         base = number(base_size)
