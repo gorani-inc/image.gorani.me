@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import hashlib
 import io
 import shutil
 import struct
@@ -732,6 +733,65 @@ class MetadataStripTests(unittest.TestCase):
         for payload in (b"heic", b"heic\x00\x00\x00\x00mi", b"SECR\x00\x00\x00\x00heic"):
             with self.subTest(payload), self.assertRaisesRegex(InvalidImageError, "file type"):
                 strip_metadata(typed(payload), "image/heic")
+        many = typed(b"heic\x00\x00\x00\x00" + b"mif1" * 1_000_000)
+        tracemalloc.start()
+        try:
+            with self.assertRaisesRegex(InvalidImageError, "file type"):
+                strip_metadata(many, "image/heic")
+            peak = tracemalloc.get_traced_memory()[1]
+        finally:
+            tracemalloc.stop()
+        self.assertLess(peak, len(many) * 3)
+
+    def test_heic_properties_and_derived_items_keep_no_free_text(self) -> None:
+        def with_property(name: bytes, payload: bytes) -> bytes:
+            """udes 속성 자리에 같은 크기의 다른 속성을 넣는다."""
+            plain = heic(0)
+            space = len(box(b"udes", SECRET))
+            size = len(box(name, payload)) - space
+            data = heic(plain.index(b"PICTURE") + size)
+            at = data.index(box(b"udes", SECRET))
+            data = data[:at] + box(name, payload) + data[at + space:]
+            for outer in (b"meta", b"iprp", b"ipco"):
+                start = data.index(outer) - 4
+                length = struct.unpack_from(">I", data, start)[0] + size
+                data = data[:start] + struct.pack(">I", length) + data[start + 4:]
+            return data
+
+        alpha = b"\x00" * 4 + b"urn:mpeg:hevc:2015:auxid:1\x00"
+        information = bytes.fromhex("0000000c000000084e01a5040001fe40")
+        cleaned = strip_metadata(with_property(b"auxC", alpha + information), "image/heic")
+        self.assertIn(alpha + information, cleaned)
+        for payload, expected in (
+            (alpha + information + SECRET, alpha + information + bytes(len(SECRET))),
+            (alpha + SECRET, alpha + bytes(len(SECRET))),
+            (b"\x00" * 4 + b"urn:maker:" + SECRET + b"\x00", bytes(15 + len(SECRET))),
+            (b"\x00" * 4 + SECRET, bytes(4 + len(SECRET))),
+        ):
+            with self.subTest(payload):
+                data = with_property(b"auxC", payload)
+                cleaned = strip_metadata(data, "image/heic")
+                self.assertEqual(len(cleaned), len(data))
+                self.assertNotIn(SECRET, cleaned)
+                self.assertIn(box(b"auxC", expected), cleaned)
+        for name in (b"cclv", b"lhvC", b"oinf", b"tols"):
+            with self.subTest(name):
+                self.assertNotIn(SECRET, strip_metadata(with_property(name, SECRET), "image/heic"))
+        with self.assertRaisesRegex(InvalidImageError, "channel count"):
+            strip_metadata(with_property(b"pixi", b"\x00" * 4 + bytes((len(SECRET),)) + SECRET), "image/heic")
+
+        # 1바이트씩 나뉜 구간의 수가 항목의 크기가 된다.
+        links = box(b"iref", b"\x00" * 4 + box(b"dimg", struct.pack(">HHH", 4, 1, 1)))
+        for kind, size in ((b"grid", 8), (b"iovl", 18), (b"tmap", 142), (b"iden", 0)):
+            for copies in (size, size + 1):
+                options = {"copies": copies, "derived": (kind,), "primary": 4}
+                data = heic(heic(0, links, **options).index(b"PICTURE"), links, **options)
+                with self.subTest(kind=kind, copies=copies):
+                    if copies == size:
+                        self.assertIn(b"PICTURE", strip_metadata(data, "image/heic"))
+                    else:
+                        with self.assertRaisesRegex(InvalidImageError, "derived item size"):
+                            strip_metadata(data, "image/heic")
 
     def test_png_animation_with_many_large_frames_is_rejected(self) -> None:
         def chunk(kind: bytes, payload: bytes) -> bytes:
@@ -1083,6 +1143,7 @@ class UploadMetadataTests(unittest.TestCase):
         self.assertEqual(len(files), 1)
         self.assertNotIn(SECRET, files[0])
         self.assertEqual(payload["original"]["bytes"], len(files[0]))
+        self.assertEqual(payload["sha256"], hashlib.sha256(files[0]).hexdigest())
         self.assertEqual((payload["original"]["width"], payload["original"]["height"]), (32, 48))
 
     @unittest.skipUnless(shutil.which("sips"), "sips is macOS only")

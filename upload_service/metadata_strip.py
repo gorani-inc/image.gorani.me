@@ -78,8 +78,22 @@ _HEIC_KEEP_REFERENCES = frozenset({b"dimg", b"thmb", b"cdsc", b"auxl", b"base", 
 _HEIC_KEEP_GROUPS = frozenset({b"altr", b"ster"})
 _HEIC_KEEP_PROPERTIES = frozenset(
     {b"hvcC", b"ispe", b"colr", b"pixi", b"irot", b"imir", b"clap", b"pasp", b"auxC", b"rloc", b"lsel",
-     b"clli", b"mdcv", b"amve", b"cclv", b"lhvC", b"oinf", b"tols"}
+     b"clli", b"mdcv", b"amve"}
 )
+# 보조 그림의 종류(투명도·깊이·밝기·인물·피부 등). 자유롭게 적는 글자라 아는 것만 남긴다.
+_HEIC_AUXILIARY_TYPES = frozenset(
+    {b"urn:mpeg:hevc:2015:auxid:1", b"urn:mpeg:hevc:2015:auxid:2",
+     b"urn:mpeg:mpegB:cicp:systems:auxiliary:alpha", b"urn:mpeg:mpegB:cicp:systems:auxiliary:depth",
+     b"urn:com:apple:photo:2018:aux:portraiteffectsmatte", b"urn:com:apple:photo:2019:aux:semanticskinmatte",
+     b"urn:com:apple:photo:2019:aux:semantichairmatte", b"urn:com:apple:photo:2019:aux:semanticteethmatte",
+     b"urn:com:apple:photo:2020:aux:semanticglassesmatte", b"urn:com:apple:photo:2020:aux:semanticskymatte",
+     b"urn:com:apple:photo:2020:aux:hdrgainmap"}
+)
+# 종류 뒤에 붙는 투명도 설명. 길이와 머리말이 정해져 있고 값은 4바이트다.
+_HEIC_ALPHA_INFORMATION = bytes.fromhex("0000000c000000084e01a504")
+_HEIC_MAX_BRANDS = 64
+# 밝기 정보(tmap)의 가장 큰 크기. 색마다 값을 따로 적은 경우다.
+_HEIC_MAX_TONE_MAP_BYTES = 142
 
 
 def strip_metadata(data: bytes, content_type: str, orientation: int = 1) -> bytes:
@@ -679,7 +693,7 @@ def _strip_heic(data: bytes, _orientation: int) -> bytes:
 def _heic_file_type(payload: bytes) -> bytes:
     """형식 표시에서 아는 브랜드만 남긴다. 버전은 비우고, 모르는 브랜드는 대표 브랜드로 바꾼다."""
     major = payload[:4]
-    if len(payload) < 8 or len(payload) % 4 or major not in _HEIC_BRANDS:
+    if not 8 <= len(payload) <= 8 + _HEIC_MAX_BRANDS * 4 or len(payload) % 4 or major not in _HEIC_BRANDS:
         raise InvalidImageError("Unsupported HEIC file type")
     brands = (payload[start:start + 4] for start in range(8, len(payload), 4))
     return major + bytes(4) + b"".join(brand if brand in _HEIC_BRANDS else major for brand in brands)
@@ -756,6 +770,8 @@ def _copy_heic_meta(
             for name, box, first, last in _iso_boxes(data, body, end):
                 if last - first != _heic_property_size(name, data[first:last]):
                     raise InvalidImageError("Invalid HEIC property size")
+                if name == b"auxC":
+                    output[first:last] = _heic_auxiliary_type(data[first:last])
                 if name == b"colr" and data[first:first + 4] != b"nclx":
                     known = data[first:first + 4] in {b"prof", b"rICC"}
                     profile = _colour_profile(data[first + 4:last]) if known else b""
@@ -783,6 +799,8 @@ def _copy_heic_meta(
     visible: set[int] = set()
     ready: set[int] = set()
     coded: set[int] = set()
+    # 다른 그림으로 만드는 항목의 종류와, 데이터의 앞 2바이트와 크기.
+    derived: dict[int, tuple[bytes, bytes, int]] = {}
     for kind, _, entry, entry_end in _iso_boxes(data, body + (6 if data[body] == 0 else 8), end):
         if kind != b"infe" or data[entry] not in {2, 3}:
             raise InvalidImageError("Unsupported HEIC item entry")
@@ -799,9 +817,11 @@ def _copy_heic_meta(
             visible.add(item_id)
             if data[named - 4:named] == b"hvc1":
                 coded.add(item_id)
-            elif data[named - 4:named] == b"iden":
-                # 다른 그림을 그대로 가리키는 항목은 데이터가 없다. 가리키는 그림은 아래에서 확인한다.
-                ready.add(item_id)
+            else:
+                derived[item_id] = (data[named - 4:named], b"", 0)
+                if data[named - 4:named] == b"iden":
+                    # 다른 그림을 그대로 가리키는 항목은 데이터가 없다. 가리키는 그림은 아래에서 확인한다.
+                    ready.add(item_id)
         # 항목 이름도 자유롭게 적는 글자다.
         output[named:entry_end] = bytes(max(entry_end - named, 0))
     kept: list[tuple[int, int]] = []
@@ -817,6 +837,9 @@ def _copy_heic_meta(
             if index < 0 or last > pictures[index][1]:
                 raise InvalidImageError("HEIC picture is outside the image data")
             ready.add(item_id)
+            if item_id in derived:
+                kind, head, size = derived[item_id]
+                derived[item_id] = (kind, (head + data[first:min(last, first + 2)])[:2], size + last - first)
     body, end = boxes[b"pitm"]
     if end - body != (6 if data[body] == 0 else 8):
         raise InvalidImageError("Invalid HEIC primary item")
@@ -825,18 +848,48 @@ def _copy_heic_meta(
     # 실제 그림 데이터까지 이어지는 항목만 쓸 수 있다. 재료가 없거나 서로를 가리키면 보여 줄 그림이 없다.
     usable = coded & ready
     for _ in range(_HEIC_MAX_DERIVATION):
-        usable |= {item_id for item_id, items in sources.items() if item_id in ready and items and items <= usable}
+        usable |= {item_id for item_id, items in sources.items() if item_id in ready and items and usable.issuperset(items)}
     if not {primary}.union(*sources.values()) <= usable:
         # 대표 그림이나 이어 붙일 조각을 모르는 종류라 비웠으면 보이지 않는 사진이 저장된다.
         raise InvalidImageError("Missing HEIC picture data")
+    for item_id, (kind, head, size) in derived.items():
+        if item_id in ready:
+            _check_heic_derived_size(kind, head, size, len(sources.get(item_id, ())))
     if _ranges_overlap(kept, private):
         raise InvalidImageError("HEIC picture overlaps private data")
     _copy_ranges(data, output, kept)
 
 
+def _heic_auxiliary_type(payload: bytes) -> bytes:
+    """보조 그림의 종류. 속성이 없으면 열지 못하는 디코더가 있어, 모르는 종류는 같은 크기로 비워 둔다."""
+    name, _, extra = payload[4:].partition(b"\x00")
+    kept = b""
+    if name in _HEIC_AUXILIARY_TYPES:
+        kept = name + b"\x00"
+        if extra.startswith(_HEIC_ALPHA_INFORMATION):
+            kept += extra[:len(_HEIC_ALPHA_INFORMATION) + 4]
+    return (bytes(4) + kept).ljust(len(payload), b"\x00")[:len(payload)]
+
+
+def _check_heic_derived_size(kind: bytes, head: bytes, size: int, sources: int) -> None:
+    """그림을 이어 붙이거나 겹치는 방법을 적은 항목 뒤에 다른 내용이 붙었는지 확인한다."""
+    # 두 번째 바이트의 마지막 비트가 켜지면 크기와 위치를 4바이트씩 적는다.
+    number = 4 if head[1:2] and head[1] & 1 else 2
+    if kind == b"grid":
+        valid = size == 4 + number * 2
+    elif kind == b"iovl":
+        valid = size == 10 + number * 2 * (1 + sources)
+    else:
+        valid = size <= (_HEIC_MAX_TONE_MAP_BYTES if kind == b"tmap" else 0)
+    if not valid:
+        raise InvalidImageError("Invalid HEIC derived item size")
+
+
 def _heic_property_size(name: bytes, payload: bytes) -> int:
     """속성의 내용이 실제로 차지하는 크기. 정해진 크기가 없으면 상자 크기를 그대로 쓴다."""
     if name == b"pixi":
+        if payload[4] > 4:
+            raise InvalidImageError("Invalid HEIC channel count")
         return 5 + payload[4]
     if name == b"colr" and payload[:4] == b"nclx":
         return 11
@@ -863,10 +916,10 @@ def _heic_associations_end(data: bytes, body: int, limit: int) -> int:
     return position
 
 
-def _heic_source_items(data: bytes, body: int, limit: int, visible: set[int]) -> dict[int, set[int]]:
+def _heic_source_items(data: bytes, body: int, limit: int, visible: set[int]) -> dict[int, list[int]]:
     """남길 그림마다 재료로 쓰는(dimg) 항목 번호."""
     number, size = (">H", 2) if data[body] == 0 else (">I", 4)
-    items: dict[int, set[int]] = {}
+    items: dict[int, list[int]] = {}
     total = 0
     for kind, _, start, end in _iso_boxes(data, body + 4, limit):
         if kind != b"dimg":
@@ -881,10 +934,10 @@ def _heic_source_items(data: bytes, body: int, limit: int, visible: set[int]) ->
         total += (last - first) // size
         if total > _MAX_PIECES:
             raise InvalidImageError("Too many HEIC item references")
-        sources = {value for value, in struct.iter_unpack(number, data[first:last])}
-        if not sources <= visible:
+        sources = [value for value, in struct.iter_unpack(number, data[first:last])]
+        if not visible.issuperset(sources):
             raise InvalidImageError("Missing HEIC picture data")
-        items.setdefault(item_id, set()).update(sources)
+        items.setdefault(item_id, []).extend(sources)
     return items
 
 
