@@ -616,6 +616,49 @@ class MetadataStripTests(unittest.TestCase):
             with self.subTest(name), self.assertRaises(InvalidImageError):
                 strip_metadata(data, "image/tiff")
 
+    def test_tiff_tags_with_wrong_types_or_counts_keep_no_text(self) -> None:
+        def with_tag(plain: bytes, tag: int, kind: int, amount: int, value: bytes) -> bytes:
+            offset = struct.unpack_from("<I", plain, 4)[0]
+            count = struct.unpack_from("<H", plain, offset)[0]
+            entries = [plain[start:start + 12] for start in range(offset + 2, offset + 2 + count * 12, 12)]
+            entries = [entry for entry in entries if struct.unpack_from("<H", entry)[0] != tag]
+            inline = value if len(value) == 4 else struct.pack("<I", len(plain))
+            entries.append(struct.pack("<HHI", tag, kind, amount) + inline)
+            data = plain[:4] + struct.pack("<I", len(plain) + len(value)) + plain[8:] + value
+            return data + struct.pack("<H", len(entries)) + b"".join(sorted(entries, key=lambda e: e[:2][::-1])) + b"\x00" * 4
+
+        plain = encode(picture(), "TIFF")
+        text = SECRET + b"\x00"
+        table = SECRET.ljust(1536, b"\x00")
+        # 남기지 않아도 그림이 열리는 태그는 버린다.
+        for tag, kind, amount, value in (
+            (301, 2, len(text), text), (282, 2, len(text), text), (318, 2, len(text), text),
+            (532, 5, 12, SECRET.ljust(96, b"\x00")), (34675, 2, len(text), text), (320, 3, 768, table),
+        ):
+            with self.subTest(tag=tag):
+                data = with_tag(plain, tag, kind, amount, value)
+                self.assertIn(SECRET, data)
+                cleaned = strip_metadata(data, "image/tiff")
+                self.assertNotIn(SECRET, cleaned)
+                self.assertEqual(
+                    Image.open(io.BytesIO(cleaned)).tobytes(), Image.open(io.BytesIO(plain)).tobytes()
+                )
+        # 그림을 푸는 데 필요한 태그면 파일을 거부한다.
+        for tag, kind, amount, value in (
+            (262, 2, len(text), text), (258, 3, 8, SECRET.ljust(16, b"\x00")), (339, 2, len(text), text),
+            (317, 3, 8, SECRET.ljust(16, b"\x00")),
+        ):
+            with self.subTest(tag=tag), self.assertRaises(InvalidImageError):
+                strip_metadata(with_tag(plain, tag, kind, amount, value), "image/tiff")
+        # 2바이트 값 뒤에 남는 자리.
+        self.assertNotIn(b"\x01\x00XY", strip_metadata(with_tag(plain, 284, 3, 1, b"\x01\x00XY"), "image/tiff"))
+        # 색상표를 쓰는 그림은 그대로 열린다.
+        palette = encode(picture().convert("P"), "TIFF")
+        before, after = Image.open(io.BytesIO(palette)), Image.open(io.BytesIO(strip_metadata(palette, "image/tiff")))
+        self.assertEqual((after.mode, after.convert("RGB").tobytes()), ("P", before.convert("RGB").tobytes()))
+        with self.assertRaisesRegex(InvalidImageError, "colour map"):
+            strip_metadata(with_tag(palette, 320, 3, 776, SECRET.ljust(1552, b"\x00")), "image/tiff")
+
     def test_tiff_whose_picture_range_covers_private_data_is_rejected(self) -> None:
         for name, exif in {"description": Image.Exif(), "gps": private_exif()}.items():
             exif[270] = SECRET.decode()
@@ -640,7 +683,7 @@ class MetadataStripTests(unittest.TestCase):
             for value, accepted in ((private, False), (len(plain), True)):
                 data = bytearray(plain) + b"\x01" * 40
                 struct.pack_into("<I", data, 4, len(data))
-                data += struct.pack("<H", count + 1) + directory + struct.pack("<HHII", 301, 3, 10, value) + b"\x00" * 4
+                data += struct.pack("<H", count + 1) + directory + struct.pack("<HHII", 318, 5, 2, value) + b"\x00" * 4
                 with self.subTest(name, accepted=accepted):
                     if accepted:
                         self.assertNotIn(SECRET, strip_metadata(bytes(data), "image/tiff"))
@@ -662,7 +705,7 @@ class MetadataStripTests(unittest.TestCase):
 
         tracemalloc.start()
         try:
-            strip_metadata(tiff(301, 318, 319, 320, 532), "image/tiff")
+            strip_metadata(tiff(318, 319, 320, 532), "image/tiff")
             peak = tracemalloc.get_traced_memory()[1]
         finally:
             tracemalloc.stop()
@@ -779,6 +822,17 @@ class MetadataStripTests(unittest.TestCase):
                 self.assertNotIn(SECRET, strip_metadata(with_property(name, SECRET), "image/heic"))
         with self.assertRaisesRegex(InvalidImageError, "channel count"):
             strip_metadata(with_property(b"pixi", b"\x00" * 4 + bytes((len(SECRET),)) + SECRET), "image/heic")
+
+        # 해독 설정에서 부가 메시지(SEI, 39·40)만 빠지고, 정리한 파일을 다시 올려도 같다.
+        def unit(kind: int, body: bytes) -> bytes:
+            return bytes((kind,)) + struct.pack(">HH", 1, len(body)) + body
+
+        settings, needed = b"\x01" + bytes(21), unit(32, b"ab") + unit(33, b"cd")
+        messages = unit(39, SECRET) + unit(0x80 | 40, SECRET)
+        cleaned = strip_metadata(with_property(b"hvcC", settings + b"\x04" + messages + needed), "image/heic")
+        self.assertNotIn(SECRET, cleaned)
+        self.assertIn(box(b"hvcC", settings + b"\x02" + needed + bytes(len(messages))), cleaned)
+        self.assertEqual(strip_metadata(cleaned, "image/heic"), cleaned)
 
         # 1바이트씩 나뉜 구간의 수가 항목의 크기가 된다.
         links = box(b"iref", b"\x00" * 4 + box(b"dimg", struct.pack(">HHH", 4, 1, 1)))

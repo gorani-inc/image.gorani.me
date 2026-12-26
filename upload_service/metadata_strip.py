@@ -4,8 +4,8 @@
 버리므로, 모르는 블록에 든 정보도 남지 않는다. 구조를 끝까지 읽지 못하면 원본을 저장하지 않도록
 InvalidImageError 를 낸다. 화면에 필요한 회전 값은 호출하는 쪽이 넘겨 다시 넣는다.
 
-기기와 편집기가 넣는 정보를 빼는 것이 목적이다. 압축된 그림 데이터 안에 일부러 숨긴 내용은 PNG 만
-확인한다. 다른 형식은 그림을 전부 풀어야 압축의 끝을 알 수 있어 그대로 옮긴다.
+기기와 편집기가 넣는 정보를 빼는 것이 목적이다. 압축된 그림 데이터와 HEIC 의 해독 설정(VPS·SPS·PPS)
+안에 일부러 숨긴 내용은 PNG 만 확인한다. 다른 형식은 그림을 전부 풀어야 압축의 끝을 알 수 있어 그대로 옮긴다.
 """
 
 from __future__ import annotations
@@ -42,19 +42,33 @@ _GIF_LOOP_APPLICATIONS = frozenset({b"NETSCAPE2.0", b"ANIMEXTS1.0"})
 _GIF_COLOUR_PROFILE = b"ICCRGBG1012"
 _TIFF_TYPE_SIZES = {1: 1, 2: 1, 3: 2, 4: 4, 5: 8, 6: 1, 7: 1, 8: 2, 9: 4, 10: 8, 11: 4, 12: 8, 13: 4}
 # 픽셀 해석에 필요한 태그. 설명·작성자·날짜·기기·XMP·IPTC·EXIF·GPS 와 모르는 태그는 버린다.
-_TIFF_KEEP = frozenset(
-    {254, 255, 256, 257, 258, 259, 262, 263, 264, 265, 266, 273, 274, 277, 278, 279, 280, 281, 282, 283,
-     284, 290, 291, 292, 293, 296, 301, 317, 318, 319, 320, 321, 322, 323, 324, 325, 332, 334, 336, 338,
-     339, 340, 341, 529, 530, 531, 532, 34675}
-)
+# 태그마다 쓸 수 있는 자료형과 값의 최대 개수. 개수가 0 이면 아래에서 따로 확인한다.
+_TIFF_TAGS = {
+    **dict.fromkeys((254, 255, 256, 257, 259, 262, 266, 274, 277, 278, 284, 292, 293, 296, 317, 322, 323, 332, 334, 531),
+                    (frozenset({3, 4}), 1)),
+    **dict.fromkeys((273, 279, 324, 325), (frozenset({3, 4}), 200_000)),
+    **dict.fromkeys((258, 338, 339), (frozenset({3, 4}), 0)),
+    **dict.fromkeys((282, 283), (frozenset({5}), 1)),
+    318: (frozenset({5}), 2),
+    319: (frozenset({5}), 6),
+    320: (frozenset({3}), 0),
+    529: (frozenset({5}), 3),
+    530: (frozenset({3}), 2),
+    532: (frozenset({5}), 6),
+    34675: (frozenset({1, 7}), 0),
+}
+_TIFF_KEEP = frozenset(_TIFF_TAGS)
+# 없어도 그림이 열리는 태그. 규격에 맞지 않으면 이 태그만 버린다. 나머지는 파일을 거부한다.
+_TIFF_OPTIONAL = frozenset({282, 283, 296, 318, 319, 332, 334, 529, 532, 34675})
 # 그림을 푸는 데 필요한 표식(SOF·DHT·SOS·DQT·DNL·DRI). 예약·확장 표식은 받지 않는다.
 # 산술 부호화(0xC9~0xCF)는 브라우저가 표시하지 못하고, 조건 표(0xCC)에 다른 내용을 넣을 수 있어 받지 않는다.
 _JPEG_PICTURE_MARKERS = frozenset({*range(0xC0, 0xC8), 0xDA, 0xDB, 0xDC, 0xDD})
 # 안에 다시 EXIF 를 담을 수 있는 JPEG 계열 압축은 받지 않는다.
 _TIFF_COMPRESSIONS = frozenset({1, 2, 3, 4, 5, 8, 32773, 32946, 34925, 50000})
 _TIFF_DATA_TAGS = ((273, 279), (324, 325))
+_TIFF_MAX_SAMPLES = 32
 # 압축 방식과 그림 위치를 잘못 읽으면 검사를 지나치거나 그림이 빠진다.
-_TIFF_CHECKED_TAGS = frozenset({254, 255, 259, 273, 279, 324, 325})
+_TIFF_CHECKED_TAGS = frozenset({254, 255, 258, 259, 262, 273, 277, 279, 324, 325})
 # 한 줄마다 나눠 저장한 큰 그림도 넘지 않는 조각 수. 태그 하나와 파일 전체에 모두 적용한다. 개수를 부풀린 파일이 메모리를 쓰지 못하게 한다.
 _MAX_PIECES = 200_000
 # 버리는 하위 디렉터리: 축소본·EXIF·GPS·상호 운용 정보.
@@ -599,7 +613,7 @@ def _strip_tiff(data: bytes, _orientation: int) -> bytes:
         if directory_bytes > len(data):
             raise InvalidImageError("Overlapping TIFF directories")
         following = struct.unpack_from(order + "I", data, end)[0]
-        entries: list[bytes] = []
+        found: dict[int, tuple[int, int, int, int]] = {}
         numbers: dict[int, tuple[int, ...]] = {}
         has_child_pictures = False
         for start in range(offset + 2, end, 12):
@@ -607,8 +621,15 @@ def _strip_tiff(data: bytes, _orientation: int) -> bytes:
             has_child_pictures |= tag == 330
             if tag not in _TIFF_KEEP or amount == 0:
                 continue
-            if kind not in _TIFF_TYPE_SIZES:
-                raise InvalidImageError("Invalid TIFF tag type")
+            if tag in found:
+                raise InvalidImageError("Repeated TIFF tag")
+            kinds, limit = _TIFF_TAGS[tag]
+            if tag in {258, 338, 339}:
+                limit = _TIFF_MAX_SAMPLES
+            if kind not in kinds or 0 < limit < amount:
+                if tag in _TIFF_OPTIONAL:
+                    continue
+                raise InvalidImageError("Invalid TIFF image tag")
             size = _TIFF_TYPE_SIZES[kind] * amount
             value = start + 8
             if size > 4:
@@ -617,14 +638,27 @@ def _strip_tiff(data: bytes, _orientation: int) -> bytes:
                 size = _colour_profile_size(data[value:value + 40], min(size, len(data) - value))
                 if not size:
                     continue
+            if tag in _TIFF_CHECKED_TAGS:
+                numbers[tag] = struct.unpack_from(f"{order}{amount}{'H' if kind == 3 else 'I'}", data, value)
+            found[tag] = (start, amount, value, size)
+        samples, bits = numbers.get(277, (1,))[0], numbers.get(258, (1,))[0]
+        if any(found[tag][1] > samples for tag in (258, 338, 339) if tag in found):
+            raise InvalidImageError("Invalid TIFF sample count")
+        if 320 in found:
+            if numbers.get(262) != (3,):
+                # 색상표를 쓰지 않는 그림에 붙은 표에는 다른 내용을 넣을 수 있다.
+                del found[320]
+            elif bits > 16 or found[320][1] != 3 << bits:
+                raise InvalidImageError("Invalid TIFF colour map")
+        entries: list[bytes] = []
+        for start, _, value, size in found.values():
+            entry = data[start:start + 12]
             if size > 4:
                 keep(value, size)
-            if tag in _TIFF_CHECKED_TAGS:
-                # 254·255·259 는 값이 하나뿐인 태그다.
-                if kind not in {3, 4} or tag in numbers or amount > (1 if tag < 273 else _MAX_PIECES):
-                    raise InvalidImageError("Invalid TIFF image tag")
-                numbers[tag] = struct.unpack_from(f"{order}{amount}{'H' if kind == 3 else 'I'}", data, value)
-            entries.append(data[start:start + 12])
+            else:
+                # 값이 4바이트보다 짧으면 남는 자리도 비운다.
+                entry = entry[:8 + size].ljust(12, b"\x00")
+            entries.append(entry)
         if has_child_pictures and (numbers.get(254, (0,))[0] & 1 or numbers.get(255) == (2,)):
             # DNG 처럼 여기에는 축소본만 있고 본 그림은 버리는 하위 디렉터리에 있다.
             raise InvalidImageError("TIFF picture is stored in a child directory")
@@ -770,6 +804,8 @@ def _copy_heic_meta(
             for name, box, first, last in _iso_boxes(data, body, end):
                 if last - first != _heic_property_size(name, data[first:last]):
                     raise InvalidImageError("Invalid HEIC property size")
+                if name == b"hvcC":
+                    output[first:last] = _heic_decoder_settings(data[first:last])
                 if name == b"auxC":
                     output[first:last] = _heic_auxiliary_type(data[first:last])
                 if name == b"colr" and data[first:first + 4] != b"nclx":
@@ -860,6 +896,21 @@ def _copy_heic_meta(
     _copy_ranges(data, output, kept)
 
 
+def _heic_decoder_settings(payload: bytes) -> bytes:
+    """해독에 필요한 설정(VPS·SPS·PPS)만 앞으로 모은다. 자유롭게 적는 부가 메시지(SEI) 등은 버린다."""
+    kept: list[bytes] = []
+    position = 23
+    for _ in range(payload[22]):
+        start = position
+        count = struct.unpack_from(">H", payload, position + 1)[0]
+        position += 3
+        for _ in range(count):
+            position += 2 + struct.unpack_from(">H", payload, position)[0]
+        if payload[start] & 0x3F in {32, 33, 34}:
+            kept.append(payload[start:position])
+    return (payload[:22] + bytes((len(kept),)) + b"".join(kept)).ljust(len(payload), b"\x00")
+
+
 def _heic_auxiliary_type(payload: bytes) -> bytes:
     """보조 그림의 종류. 속성이 없으면 열지 못하는 디코더가 있어, 모르는 종류는 같은 크기로 비워 둔다."""
     name, _, extra = payload[4:].partition(b"\x00")
@@ -900,7 +951,8 @@ def _heic_property_size(name: bytes, payload: bytes) -> int:
             position += 3
             for _ in range(count):
                 position += 2 + struct.unpack_from(">H", payload, position)[0]
-        return position
+        # 이미 정리한 파일은 부가 메시지를 뺀 자리가 0 으로 채워져 있다.
+        return position if payload[position:].strip(b"\x00") else max(position, len(payload))
     return _HEIC_PROPERTY_SIZES.get(name, len(payload))
 
 
