@@ -133,6 +133,8 @@ def _strip_jpeg(data: bytes, orientation: int) -> bytes:
         elif 0xE0 <= marker <= 0xEF or marker == 0xFE:
             continue
         elif marker in _JPEG_PICTURE_MARKERS:
+            if _jpeg_table_end(marker, payload) != len(payload):
+                raise InvalidImageError("Invalid JPEG segment size")
             body.append(segment)
         else:
             raise InvalidImageError("Unsupported JPEG marker")
@@ -142,6 +144,23 @@ def _strip_jpeg(data: bytes, orientation: int) -> bytes:
             body.append(data[position:end])
             position = end
     return b"".join((b"\xff\xd8", *header, exif, *body, b"\xff\xd9"))
+
+
+def _jpeg_table_end(marker: int, payload: bytes) -> int:
+    """표나 머리말의 내용이 실제로 끝나는 위치. 뒤에 다른 내용이 붙었는지 확인하는 데 쓴다."""
+    if marker in {0xDC, 0xDD}:
+        return 2
+    if marker == 0xDA:
+        return 4 + 2 * payload[0]
+    if 0xC0 <= marker <= 0xCF and marker not in {0xC4, 0xC8, 0xCC}:
+        return 6 + 3 * payload[5]
+    position = 0
+    while marker in {0xC4, 0xDB} and position < len(payload):
+        if marker == 0xDB:
+            position += 129 if payload[position] >> 4 else 65
+        else:
+            position += 17 + sum(payload[position + 1:position + 17])
+    return position if marker in {0xC4, 0xDB} else len(payload)
 
 
 def _jpeg_scan_end(data: bytes, position: int) -> int:
@@ -161,6 +180,22 @@ def _jpeg_scan_end(data: bytes, position: int) -> int:
 
 def _png_chunk(kind: bytes, payload: bytes) -> bytes:
     return struct.pack(">I", len(payload)) + kind + payload + struct.pack(">I", zlib.crc32(kind + payload))
+
+
+def _png_size_limit(kind: bytes, header: bytes, colours: int) -> int | None:
+    """색상 유형과 팔레트 색 수(colours)에 따라 크기가 정해지는 청크의 최대 크기."""
+    colour = header[9]
+    if kind == b"PLTE":
+        return 3 * (1 << min(header[8], 8))
+    if kind == b"hIST":
+        return 2 * colours
+    if kind == b"sBIT":
+        return 3 if colour == 3 else _PNG_CHANNELS.get(colour, 0)
+    if kind == b"bKGD":
+        return {2: 6, 3: 1, 6: 6}.get(colour, 2)
+    if kind == b"tRNS":
+        return {0: 2, 2: 6, 3: colours}.get(colour, 0)
+    return None
 
 
 def _png_colour_profile(payload: bytes) -> bytes:
@@ -211,6 +246,8 @@ def _strip_png(data: bytes, orientation: int) -> bytes:
     header = data[16:29]
     # 첫 그림과, 애니메이션이면 fcTL 마다 시작하는 프레임. 크기와 압축 데이터 조각을 모은다.
     pictures: list[tuple[int, int, list[bytes]]] = [(*struct.unpack_from(">II", header), [])]
+    colours = 0
+    seen: set[bytes] = set()
     output = [_PNG_SIGNATURE]
     position = 8
     while True:
@@ -221,6 +258,15 @@ def _strip_png(data: bytes, orientation: int) -> bytes:
             raise InvalidImageError("Truncated PNG chunk")
         if length != _PNG_SIZES.get(kind, length):
             raise InvalidImageError("Invalid PNG chunk size")
+        limit = _png_size_limit(kind, header, colours)
+        if limit is not None and length > limit:
+            raise InvalidImageError("Invalid PNG chunk size")
+        if kind == b"PLTE":
+            colours = length // 3
+        if kind in seen and kind not in {b"IDAT", b"fcTL", b"fdAT"} and (kind in _PNG_KEEP or kind == b"iCCP"):
+            # 디코더는 하나만 쓰므로 나머지에 다른 내용을 넣을 수 있다.
+            raise InvalidImageError("Repeated PNG chunk")
+        seen.add(kind)
         if kind in _PNG_KEEP:
             output.append(data[position:end])
         elif kind == b"iCCP":
@@ -255,6 +301,13 @@ def _riff_chunks(data: bytes, position: int, limit: int):
         position = end + (size & 1)
 
 
+def _reject_repeated_webp(kinds: list[bytes]) -> None:
+    kinds = [kind for kind in kinds if kind in _WEBP_KEEP and kind != b"ANMF"]
+    if len(kinds) != len(set(kinds)):
+        # 디코더는 하나만 쓰므로 나머지에 다른 내용을 넣을 수 있다.
+        raise InvalidImageError("Repeated WebP chunk")
+
+
 def _riff_chunk(kind: bytes, payload: bytes) -> bytes:
     return kind + struct.pack("<I", len(payload)) + payload + b"\x00" * (len(payload) & 1)
 
@@ -267,6 +320,7 @@ def _strip_webp(data: bytes, orientation: int) -> bytes:
         raise InvalidImageError("Truncated WebP file")
     chunks: list[bytes] = []
     extended = False
+    _reject_repeated_webp([kind for kind, _ in _riff_chunks(data, 12, limit)])
     for kind, payload in _riff_chunks(data, 12, limit):
         if kind not in _WEBP_KEEP:
             continue
@@ -280,6 +334,7 @@ def _strip_webp(data: bytes, orientation: int) -> bytes:
             payload = bytes((flags,)) + payload[1:]
         elif kind == b"ANMF":
             # 애니메이션 프레임은 앞 16바이트가 위치·시간이고 뒤에 다시 청크가 이어진다.
+            _reject_repeated_webp([inner for inner, _ in _riff_chunks(payload, 16, len(payload))])
             payload = payload[:16] + b"".join(
                 _riff_chunk(inner, value)
                 for inner, value in _riff_chunks(payload, 16, len(payload))
@@ -586,7 +641,7 @@ def _copy_heic_meta(
         if kind == b"ipco":
             _copy_heic_boxes(data, output, body, end, _HEIC_KEEP_PROPERTIES)
             for name, _, first, last in _iso_boxes(data, body, end):
-                if last - first != _HEIC_PROPERTY_SIZES.get(name, last - first):
+                if last - first != _heic_property_size(name, data[first:last]):
                     raise InvalidImageError("Invalid HEIC property size")
         elif kind != b"ipma":
             raise InvalidImageError("Unsupported HEIC property box")
@@ -646,6 +701,23 @@ def _copy_heic_meta(
         raise InvalidImageError("Missing HEIC picture data")
     if _ranges_overlap(kept, private):
         raise InvalidImageError("HEIC picture overlaps private data")
+
+
+def _heic_property_size(name: bytes, payload: bytes) -> int:
+    """속성의 내용이 실제로 차지하는 크기. 정해진 크기가 없으면 상자 크기를 그대로 쓴다."""
+    if name == b"pixi":
+        return 5 + payload[4]
+    if name == b"colr" and payload[:4] == b"nclx":
+        return 11
+    if name == b"hvcC":
+        position = 23
+        for _ in range(payload[22]):
+            count = struct.unpack_from(">H", payload, position + 1)[0]
+            position += 3
+            for _ in range(count):
+                position += 2 + struct.unpack_from(">H", payload, position)[0]
+        return position
+    return _HEIC_PROPERTY_SIZES.get(name, len(payload))
 
 
 def _heic_associations_end(data: bytes, body: int, limit: int) -> int:

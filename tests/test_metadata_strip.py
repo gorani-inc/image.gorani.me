@@ -196,6 +196,86 @@ class MetadataStripTests(unittest.TestCase):
             with self.subTest(name), self.assertRaisesRegex(InvalidImageError, "after PNG image"):
                 strip_metadata(data, "image/png")
 
+    def test_data_in_blocks_sized_by_their_contents_is_rejected(self) -> None:
+        def chunk(kind: bytes, body: bytes) -> bytes:
+            return struct.pack(">I", len(body)) + kind + body + struct.pack(">I", zlib.crc32(kind + body))
+
+        colours = b"\x01\x02\x03" * 2
+        for colour, kind, body in (
+            (0, b"sBIT", b"\x08"), (2, b"sBIT", b"\x08" * 3), (3, b"sBIT", b"\x08" * 3), (4, b"sBIT", b"\x08" * 2),
+            (6, b"sBIT", b"\x08" * 4), (0, b"bKGD", b"\x00" * 2), (2, b"bKGD", b"\x00" * 6), (3, b"bKGD", b"\x00"),
+            (0, b"tRNS", b"\x00" * 2), (2, b"tRNS", b"\x00" * 6), (3, b"tRNS", b"\x00" * 2), (3, b"hIST", b"\x00" * 4),
+        ):
+            def png(*extra: bytes) -> bytes:
+                rows = b"\x00" * (1 + {0: 1, 2: 3, 3: 1, 4: 2, 6: 4}[colour])
+                return b"".join((
+                    b"\x89PNG\r\n\x1a\n", chunk(b"IHDR", struct.pack(">IIBBBBB", 1, 1, 8, colour, 0, 0, 0)),
+                    chunk(b"PLTE", colours) if colour == 3 else b"", *extra,
+                    chunk(b"IDAT", zlib.compress(rows)), chunk(b"IEND", b""),
+                ))
+
+            plain = png(chunk(kind, body))
+            with self.subTest(colour=colour, kind=kind):
+                self.assertEqual(strip_metadata(plain, "image/png"), plain)
+                with self.assertRaisesRegex(InvalidImageError, "PNG chunk size"):
+                    strip_metadata(png(chunk(kind, body + SECRET)), "image/png")
+                with self.assertRaisesRegex(InvalidImageError, "Repeated PNG"):
+                    strip_metadata(png(chunk(kind, body), chunk(kind, body)), "image/png")
+        palette = encode(picture().convert("P"), "PNG")
+        at = palette.index(b"PLTE") - 4
+        end = at + 12 + struct.unpack_from(">I", palette, at)[0]
+        with self.assertRaisesRegex(InvalidImageError, "PNG chunk size"):
+            strip_metadata(palette[:at] + chunk(b"PLTE", b"\x00" * 768 + SECRET) + palette[end:], "image/png")
+
+        jpeg = encode(picture(), "JPEG")
+        for marker in (b"\xff\xc0", b"\xff\xc4", b"\xff\xda", b"\xff\xdb"):
+            at = jpeg.index(marker) + 2
+            length = struct.unpack_from(">H", jpeg, at)[0]
+            changed = jpeg[:at] + struct.pack(">H", length + len(SECRET)) + jpeg[at + 2:at + length] + SECRET + jpeg[at + length:]
+            with self.subTest(marker=marker), self.assertRaisesRegex(InvalidImageError, "JPEG segment size"):
+                strip_metadata(changed, "image/jpeg")
+
+        webp = encode(picture(), "WEBP", lossless=True)
+        moving = encode(
+            picture(), "WEBP", lossless=True, save_all=True,
+            append_images=[picture().transpose(Image.Transpose.ROTATE_180)],
+        )
+        hidden = b"VP8L" + struct.pack("<I", len(SECRET) + 1) + SECRET + b"\x00"
+        frame = moving.index(b"ANMF")
+        inner = frame + 8 + struct.unpack_from("<I", moving, frame + 4)[0]
+        for data in (
+            webp + hidden,
+            moving[:frame + 4] + struct.pack("<I", inner - frame - 8 + len(hidden)) + moving[frame + 8:inner]
+            + hidden + moving[inner:],
+        ):
+            data = data[:4] + struct.pack("<I", len(data) - 8) + data[8:]
+            with self.assertRaisesRegex(InvalidImageError, "Repeated WebP"):
+                strip_metadata(data, "image/webp")
+
+        hevc = b"\x01" + b"\x00" * 21 + b"\x01" + b"\x20\x00\x01\x00\x02ab"
+        plain = heic(heic(0).index(b"PICTURE"))
+        for name, body in (
+            (b"pixi", b"\x00" * 4 + b"\x03\x08\x08\x08"), (b"colr", b"nclx" + b"\x00" * 7),
+            (b"hvcC", hevc),
+        ):
+            for payload, accepted in ((body, True), (body + SECRET, False)):
+                # 뒤의 자리를 옮기지 않도록, 지워지는 속성(udes) 자리에 같은 크기로 넣는다.
+                grown = len(box(name, payload)) - len(box(b"udes", SECRET))
+                data = plain.replace(box(b"udes", SECRET), box(name, payload), 1)
+                for outer in (b"meta", b"iprp", b"ipco"):
+                    at = data.index(outer) - 4
+                    data = data[:at] + struct.pack(">I", struct.unpack_from(">I", data, at)[0] + grown) + data[at + 4:]
+                table = data.index(b"iloc") + 12
+                for entry in range(3):
+                    at = table + entry * 14 + 6
+                    data = data[:at] + struct.pack(">I", struct.unpack_from(">I", data, at)[0] + grown) + data[at + 4:]
+                with self.subTest(name=name, accepted=accepted):
+                    if accepted:
+                        self.assertIn(box(name, payload), strip_metadata(data, "image/heic"))
+                    else:
+                        with self.assertRaisesRegex(InvalidImageError, "HEIC property size"):
+                            strip_metadata(data, "image/heic")
+
     def test_webp_drops_exif_and_xmp_but_keeps_orientation_and_animation(self) -> None:
         still = encode(picture(mode="RGBA"), "WEBP", lossless=True, exif=private_exif(3), xmp=SECRET)
         self.assert_clean(still, strip_metadata(still, "image/webp", 3), 3)
